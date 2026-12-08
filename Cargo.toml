@@ -1,6 +1,6 @@
 [package]
 name = "certval-cli"
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 description = """
 An openssl-style command-line tool for X.509 certificates, CRLs, OCSP and DER, with RFC 5280
 certification path validation by certval.
@@ -35,9 +35,9 @@ awslc-fips = ["certval-awslc/fips"]
 cryptokit = ["certval-security-framework/pqc"]
 
 [dependencies]
-certval = { version = "0.2.0-rc.3", features = ["remote", "rsa", "pqc"] }
-certval-cms = { version = "0.1.0-rc.2", features = ["pqc"] }
-certval-awslc = { version = "0.1.0-rc.1", default-features = false, features = ["cms"] }
+certval = { version = "0.2.0-rc.5", features = ["remote", "rsa", "pqc"] }
+certval-cms = { version = "0.1.0-rc.3", features = ["pqc"] }
+certval-awslc = { version = "0.1.0-rc.2", default-features = false, features = ["cms"] }
 certval-pkcs11 = { version = "0.1.0-rc.1", features = ["cms"] }
 certval_stores_core = "0.1.0-rc.1"
 certval_stores_fpki = "1.0.0-rc.1"
@@ -70,13 +70,13 @@ sec1 = "0.8.1"
 libc = "0.2.191"
 
 [target.'cfg(not(windows))'.dependencies]
-certval-openssl = { version = "0.1.0-rc.1", features = ["cms"], optional = true }
+certval-openssl = { version = "0.1.0-rc.2", features = ["cms"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-certval-security-framework = { version = "0.1.0-rc.1", features = ["cms"] }
+certval-security-framework = { version = "0.1.0-rc.2", features = ["cms"] }
 
 [target.'cfg(windows)'.dependencies]
-certval-cng = { version = "0.1.0-rc.1", features = ["cms"] }
+certval-cng = { version = "0.1.0-rc.2", features = ["cms"] }
 
 [patch.crates-io]
 # Uncomment while developing certval and this crate together: it redirects the crates.io dependency

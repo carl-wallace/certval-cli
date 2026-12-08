@@ -107,8 +107,11 @@ adds the content-type, message-digest and signing-certificate-v2 attributes; `--
 leaves out the last. `--detached` leaves the content out, `--include none` leaves the signer's
 certificate out, and `--certfile` adds certificates such as intermediates. `verify` verifies each
 signer's signature, and with `--anchor` or `--store` validates its certificate too, through the CA
-certificates the message contains and any `--chain`. `--content` names the content of a detached
-signature, and `--policy any` accepts a message if any signer verifies.
+certificates the message contains and any `--chain`; `--chain` also supplies a signer's certificate
+a message leaves out (`--include none`). `--content` names the content of a detached
+signature. `--policy` decides which signers must verify: `all-must-verify` (the default), every
+signer; `first-valid`, at least one, stopping at the first that verifies; `report-all`, every signer
+checked and reported, with success only when every signer verified.
 
 Messages are read as DER or PEM and written as DER, or as PEM (`--outform pem`) labelled `CMS`,
 which `openssl cms` reads with `-inform DER` or `-inform PEM`. S/MIME is neither read nor written.

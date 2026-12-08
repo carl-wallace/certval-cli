@@ -85,8 +85,9 @@
 #                     macOS, aws_lc_fips_*_crypto.dll on Windows), for a certval that does not
 #                     start on its own; by default it is looked for beside the binary as above
 #
-# For pkcs11, the RSA and EC keys are put on the token with pkcs11-tool (OpenSC) as token objects
-# with an ID of this run's own, and removed when the script exits. Decrypting takes the key by the
+# For pkcs11, the keys are put on the token with pkcs11-tool (OpenSC) as token objects with an ID of
+# this run's own, and removed when the script exits. ML-KEM keys go on with SoftHSM's softhsm2-util,
+# which keeps the seed that pkcs11-tool drops and SoftHSM needs to decapsulate (see softhsm_util). Decrypting takes the key by the
 # message's recipient identifiers and signing by --cert, as `certval cms` does without --key. Each
 # is put on a second time with its CA certificate, for issue, crl and ocsp, which take the CA's key
 # by --cert as well. The delegated OCSP responder's key stays a file, so pkcs11 is n/a for it.
@@ -337,6 +338,42 @@ p11tool() {
     logcmd pkcs11-tool --module "$PKCS11_MODULE" ${token[@]+"${token[@]}"} --login --pin "$PKCS11_PIN" "$@"
     pkcs11-tool --module "$PKCS11_MODULE" ${token[@]+"${token[@]}"} --login --pin "$PKCS11_PIN" "$@"
 }
+# The softhsm2-util of the SoftHSM build behind --pkcs11-module (SOFTHSM2_UTIL overrides), or
+# nothing for another module. pkcs11-tool (OpenSC 0.27) drops an ML-KEM key's seed when it writes a
+# PKCS #8 key, and SoftHSM decapsulates only with the seed (CKA_SEED), so ML-KEM keys go on with
+# softhsm2-util --import, which keeps it. It has to be the module's own build: an older
+# softhsm2-util on PATH may have no ML-KEM.
+softhsm_util() {
+    if [ -n "${SOFTHSM2_UTIL:-}" ]; then
+        echo "$SOFTHSM2_UTIL"
+        return
+    fi
+    case $(basename "$PKCS11_MODULE") in
+        libsofthsm2.*)
+            local util
+            util=$(cd "$(dirname "$PKCS11_MODULE")/../.." 2>/dev/null && pwd)/bin/softhsm2-util
+            [ -x "$util" ] && echo "$util" ;;
+    esac
+}
+
+# Puts key K's private key (PKCS #8 in $PKI/K.key and $PKI/K.p8) on the token with ID and LABEL,
+# and any further arguments as pkcs11-tool usage flags.
+put_private_key() {
+    local k=$1 id=$2 label=$3 util
+    shift 3
+    case $k in
+        mlkem*)
+            util=$(softhsm_util)
+            if [ -n "$util" ] && [ -n "$PKCS11_TOKEN" ]; then
+                logcmd "$util" --import "$PKI/$k.key" --token "$PKCS11_TOKEN" --label "$label" \
+                    --id "$id" --pin "$PKCS11_PIN" --no-public-key
+                "$util" --import "$PKI/$k.key" --token "$PKCS11_TOKEN" --label "$label" \
+                    --id "$id" --pin "$PKCS11_PIN" --no-public-key
+                return
+            fi ;;
+    esac
+    p11tool --write-object "$PKI/$k.p8" --type privkey --id "$id" --label "$label" "$@"
+}
 cleanup_token() {
     local id
     logcase "removing the keys from the token"
@@ -360,7 +397,7 @@ case " $BACKENDS " in
                 id=$run_id$(printf '%02x' "$n")
                 ossl pkcs8 -topk8 -nocrypt -in "$k.key" -outform DER -out "$k.p8"
                 ossl x509 -in "$k.crt" -outform DER -out "$k.der"
-                if p11tool --write-object "$PKI/$k.p8" --type privkey --id "$id" --label "certval-interop-$k" \
+                if put_private_key "$k" "$id" "certval-interop-$k" \
                         --usage-sign --usage-decrypt --usage-derive >/dev/null 2>&1; then
                     TOKEN_IDS="$TOKEN_IDS $id"
                     if p11tool --write-object "$PKI/$k.der" --type cert --id "$id" --label "certval-interop-$k" >/dev/null 2>&1; then
