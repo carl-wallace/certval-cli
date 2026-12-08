@@ -76,8 +76,10 @@
 #                     macOS, aws_lc_fips_*_crypto.dll on Windows), for a certval that does not
 #                     start on its own; by default it is looked for beside the binary as above
 #
-# For pkcs11, the RSA, EC and ML-KEM keys are put on the token with pkcs11-tool (OpenSC) as token
-# objects with an ID of this run's own, and removed when the script exits. Decrypting takes the key
+# For pkcs11, the RSA, EC and ML-KEM keys are put on the token as token objects with an ID of this
+# run's own, and removed when the script exits: with pkcs11-tool (OpenSC), except ML-KEM keys, which
+# go on with SoftHSM's softhsm2-util, keeping the seed that pkcs11-tool drops and SoftHSM needs to
+# decapsulate (see softhsm_util). Decrypting takes the key
 # by the message's recipient identifiers, as `certval cms decrypt` does without --key.
 #
 # Exit status: 0 when every cell is ok, sw, no or n/a; 1 when any is ACCEPTED, REASON, DECODE,
@@ -314,6 +316,42 @@ p11tool() {
     logcmd pkcs11-tool --module "$PKCS11_MODULE" ${token[@]+"${token[@]}"} --login --pin "$PKCS11_PIN" "$@"
     pkcs11-tool --module "$PKCS11_MODULE" ${token[@]+"${token[@]}"} --login --pin "$PKCS11_PIN" "$@"
 }
+# The softhsm2-util of the SoftHSM build behind --pkcs11-module (SOFTHSM2_UTIL overrides), or
+# nothing for another module. pkcs11-tool (OpenSC 0.27) drops an ML-KEM key's seed when it writes a
+# PKCS #8 key, and SoftHSM decapsulates only with the seed (CKA_SEED), so ML-KEM keys go on with
+# softhsm2-util --import, which keeps it. It has to be the module's own build: an older
+# softhsm2-util on PATH may have no ML-KEM.
+softhsm_util() {
+    if [ -n "${SOFTHSM2_UTIL:-}" ]; then
+        echo "$SOFTHSM2_UTIL"
+        return
+    fi
+    case $(basename "$PKCS11_MODULE") in
+        libsofthsm2.*)
+            local util
+            util=$(cd "$(dirname "$PKCS11_MODULE")/../.." 2>/dev/null && pwd)/bin/softhsm2-util
+            [ -x "$util" ] && echo "$util" ;;
+    esac
+}
+
+# Puts key K's private key (PKCS #8 in $PKI/K.key and $PKI/K.p8) on the token with ID and LABEL,
+# and any further arguments as pkcs11-tool usage flags.
+put_private_key() {
+    local k=$1 id=$2 label=$3 util
+    shift 3
+    case $k in
+        mlkem*)
+            util=$(softhsm_util)
+            if [ -n "$util" ] && [ -n "$PKCS11_TOKEN" ]; then
+                logcmd "$util" --import "$PKI/$k.key" --token "$PKCS11_TOKEN" --label "$label" \
+                    --id "$id" --pin "$PKCS11_PIN" --no-public-key
+                "$util" --import "$PKI/$k.key" --token "$PKCS11_TOKEN" --label "$label" \
+                    --id "$id" --pin "$PKCS11_PIN" --no-public-key
+                return
+            fi ;;
+    esac
+    p11tool --write-object "$PKI/$k.p8" --type privkey --id "$id" --label "$label" "$@"
+}
 cleanup_token() {
     local id
     logcase "removing the keys from the token"
@@ -337,7 +375,7 @@ case " $BACKENDS " in
                 id=$run_id$(printf '%02x' "$n")
                 ossl pkcs8 -topk8 -nocrypt -in "$k.key" -outform DER -out "$k.p8"
                 ossl x509 -in "$k.crt" -outform DER -out "$k.der"
-                if p11tool --write-object "$PKI/$k.p8" --type privkey --id "$id" --label "certval-tamper-$k" \
+                if put_private_key "$k" "$id" "certval-tamper-$k" \
                         --usage-decrypt --usage-derive >/dev/null 2>&1; then
                     TOKEN_IDS="$TOKEN_IDS $id"
                     if p11tool --write-object "$PKI/$k.der" --type cert --id "$id" --label "certval-tamper-$k" >/dev/null 2>&1; then
@@ -529,8 +567,11 @@ certval_validates() {
 
 # ---- decrypt: openssl encrypts, the message is broken, certval decrypts
 
-# The reasons certval gives.
-KT_FAILED='key transport failed'
+# The reasons certval gives. With a key on a PKCS #11 token, a key transport or key agreement the
+# module refuses is reported in the module's words, naming the operation, rather than as certval's
+# own "failed".
+KT_FAILED='key transport failed|PKCS #11 module could not perform RSAES-OAEP decryption'
+KA_FAILED='key agreement failed|PKCS #11 module could not perform ECDH'
 UNWRAP_FAILED='key unwrap failed'
 CONTENT_FAILED='content decryption failed'
 
@@ -596,9 +637,9 @@ if wanted decrypt; then
 
         # ECDH. The originator key's first X octet: a point off the curve, which must not reach
         # the key agreement as a point of another curve.
-        decrypt_case "p256 originator key off the curve" p256 "key agreement failed" \
+        decrypt_case "p256 originator key off the curve" p256 "$KA_FAILED" \
             "flip first 'BIT STRING' '' AT+5" -aes-256-cbc $ECDH
-        decrypt_case "p384 originator key off the curve" p384 "key agreement failed" \
+        decrypt_case "p384 originator key off the curve" p384 "$KA_FAILED" \
             "flip first 'BIT STRING' '' AT+5" -aes-256-gcm -keyopt ecdh_kdf_md:sha384
         decrypt_case "p256 encryptedKey" p256 "$UNWRAP_FAILED" \
             "flip first 'OCTET STRING' '' AT+LEN-1" -aes-256-cbc $ECDH
