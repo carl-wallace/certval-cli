@@ -2,10 +2,17 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
-## Unreleased
+## [0.1.0-rc.3] - 2026-12-08
 
 - `list-crypto` lists the `--crypto` implementations the build offers, which follow the platform
   and the crate's features.
+- `cms verify --policy` takes `all-must-verify` (the default), `first-valid` or `report-all`, after
+  certval-cms's `SignerPolicy`; `all` and `any` are gone. `first-valid` is the pass/fail `any` was,
+  and lists the signers it did not check. `report-all` checks and reports every signer, and succeeds,
+  writing `--out`, only when every signer verified.
+- `cms verify --chain` certificates also supply a signer's certificate the message leaves out
+  (`cms sign --include none`), with or without `--anchor` or `--store`.
+- Requires certval-cms 0.1.0-rc.3, the 0.1.0-rc.2 providers and certval 0.2.0-rc.5.
 
 ## [0.1.0-rc.2] - 2026-11-15
 

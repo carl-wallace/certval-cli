@@ -12,8 +12,8 @@ use certval_cms::{
     rsa_pss, AuthEnvelopedDataBuilder, CmsEnvironment, ContentEncryptionAlgorithm, DigestAlgorithm,
     EnvelopedDataBuilder, IncludeCertificates, KdfAlgorithm, KemRecipient, KeyAgreeRecipient,
     KeyAgreementAlgorithm, KeyTransRecipient, KeyTransportAlgorithm, KeyWrapAlgorithm,
-    SharedSigningCredential, SignedDataBuilder, Signer, SignerPolicy, SigningCredential,
-    SigningCredentialLookup, Vetting,
+    SharedSigningCredential, SignedDataBuilder, Signer, SignerCertificateSource, SignerPolicy,
+    SigningCredential, SigningCredentialLookup, Vetting,
 };
 use clap::ValueEnum;
 use cms::cert::IssuerAndSerialNumber;
@@ -176,10 +176,13 @@ pub enum Include {
 /// Which signers must verify for a SignedData to be accepted.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Policy {
-    /// Every signer
-    All,
-    /// At least one signer
-    Any,
+    /// Every signer must verify; checking stops at the first that fails
+    AllMustVerify,
+    /// At least one signer must verify; checking stops at the first that does
+    FirstValid,
+    /// Every signer is checked and reported; the exit status is success only when every signer
+    /// verified
+    ReportAll,
 }
 
 // ---- encrypt
@@ -582,7 +585,7 @@ pub struct VerifyArgs {
     pub out: Option<String>,
 
     /// Which signers must verify
-    #[arg(long, value_enum, default_value_t = Policy::All)]
+    #[arg(long, value_enum, default_value_t = Policy::AllMustVerify)]
     pub policy: Policy,
 
     /// Trust anchor certificate, DER, or PEM holding one or more; repeatable. With this or
@@ -596,8 +599,8 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub store: Option<String>,
 
-    /// Intermediate CA certificate to consider, beyond those the message contains, DER, or PEM
-    /// holding one or more; repeatable
+    /// Certificate to consider, DER, or PEM holding one or more; repeatable: an intermediate CA
+    /// beyond those the message contains, or a signer's certificate the message does not carry
     #[arg(long, value_name = "FILE")]
     pub chain: Vec<String>,
 
@@ -635,10 +638,25 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
             &args.crl,
         )?;
     }
-    let env: CmsEnvironment = args.crypto.cms_environment(pe);
+    let mut env: CmsEnvironment = args.crypto.cms_environment(pe);
+    // --chain certificates are also where a signer's certificate is found when the message does
+    // not carry it, as when it was signed with --include none.
+    if !args.chain.is_empty() {
+        let mut certificates = vec![];
+        for file in &args.chain {
+            for bytes in read_certs(file)? {
+                certificates.push(
+                    Certificate::from_der(&bytes)
+                        .map_err(|e| format!("{file}: not a certificate: {e}"))?,
+                );
+            }
+        }
+        env.add_signer_certificate_source(ChainCertificates(certificates));
+    }
     let policy = match args.policy {
-        Policy::All => SignerPolicy::All,
-        Policy::Any => SignerPolicy::Any,
+        Policy::AllMustVerify => SignerPolicy::AllMustVerify,
+        Policy::FirstValid => SignerPolicy::FirstValid,
+        Policy::ReportAll => SignerPolicy::ReportAll,
     };
     let verified = env.verify_signed_data(
         &content_info,
@@ -647,7 +665,7 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
         policy,
     )?;
 
-    for signer in &verified.signers {
+    for signer in &verified.verified_signers {
         let validated = match &signer.vetting {
             Vetting::Validated(_) => "certificate validated",
             _ => "certificate not validated",
@@ -666,10 +684,38 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
     for (sid, e) in &verified.failed {
         println!("signer {}: {e}", signer_identifier(sid));
     }
-    if let Some(out) = &args.out {
-        write_content(Some(out), &verified.content)?;
+    for sid in &verified.unchecked {
+        println!("signer {}: not checked", signer_identifier(sid));
     }
-    Ok(true)
+    // Under report-all the library returns a report, not a verdict, even when no signer verified:
+    // nothing is written out then, and the exit status says whether every signer verified.
+    let accepted = match args.policy {
+        Policy::ReportAll => verified.failed.is_empty(),
+        _ => true,
+    };
+    if accepted {
+        if let Some(out) = &args.out {
+            write_content(Some(out), &verified.content)?;
+        }
+    }
+    Ok(accepted)
+}
+
+/// The --chain certificates as a source of signers' certificates.
+struct ChainCertificates(Vec<Certificate>);
+
+impl SignerCertificateSource for ChainCertificates {
+    fn find_signer_certificate(
+        &self,
+        _env: &CmsEnvironment,
+        sid: &SignerIdentifier,
+    ) -> certval_cms::Result<Option<Certificate>> {
+        Ok(self
+            .0
+            .iter()
+            .find(|cert| certval_cms::signer_matches(sid, cert))
+            .cloned())
+    }
 }
 
 // ---- files
