@@ -1,5 +1,6 @@
-//! What validates certificates: trust anchors from files or a store compiled into the binary,
-//! intermediates, CRLs and path validation settings, shared by `verify` and `cms verify`.
+//! What validates certificates: trust anchors from files, a CBOR trust anchor store or a store
+//! compiled into the binary, intermediates, CRLs and path validation settings, shared by `verify`
+//! and `cms verify`.
 
 use certval::*;
 use certval_stores_core::{prepare_certval_environment, TrustStoreProvider};
@@ -52,13 +53,21 @@ pub fn settings(file: Option<&str>) -> Result<CertificationPathSettings> {
     }
 }
 
-/// Adds trust anchors, from `anchors` or `store`, intermediates from `chain` and the store, and
-/// CRLs from `crls` to `pe`. Returns whether the store holds anchors only.
+/// Adds trust anchors, from `anchors` and `ta_cbor` or from `store`, intermediates from the store,
+/// `cbor` and `chain`, and CRLs from `crls` to `pe`. Returns whether the store holds anchors only.
+///
+/// The intermediates go into one certificate source. Partial paths are extended, not found again,
+/// when they join a source whose anchors are already registered: the store's, with `cbor` merged
+/// into it and `chain` added. Without a store, the anchors are new to `cbor`'s partial paths, so
+/// they are all found again.
+#[allow(clippy::too_many_arguments)]
 pub fn add_trust(
     pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     anchors: &[String],
+    ta_cbor: Option<&str>,
     store: Option<&str>,
+    cbor: Option<&str>,
     chain: &[String],
     crls: &[String],
 ) -> Result<bool> {
@@ -74,7 +83,11 @@ pub fn add_trust(
         anchors_only = entry.cert_store_cbor.is_none();
         prepare_certval_environment(&providers(), pe, store)?;
     } else {
-        let mut ta_source = TaSource::new();
+        let mut ta_source = match ta_cbor {
+            Some(file) => TaSource::new_from_cbor(&read_file(file)?)
+                .map_err(|e| format!("{file}: not a CBOR trust anchor store: {e}"))?,
+            None => TaSource::new(),
+        };
         for file in anchors {
             for (i, bytes) in read_certs(file)?.into_iter().enumerate() {
                 ta_source.push(CertFile {
@@ -87,9 +100,26 @@ pub fn add_trust(
         pe.add_trust_anchor_source(Box::new(ta_source));
     }
 
-    // Registered even when --chain names nothing: path building runs only through certificate
-    // sources, so without one a target issued directly by an anchor would find no path.
-    let mut cert_source = CertSource::new();
+    // The --chain certificates join the store's certificate source, when the store set one, so a
+    // path may run through both: partial paths are found within one source. Without a store's
+    // source a new one is registered, even when --chain names nothing: path building runs only
+    // through certificate sources, so without one a target issued directly by an anchor would
+    // find no path.
+    let mut cert_source = pe.take_certificate_source().unwrap_or_default();
+    if let Some(file) = cbor {
+        let ca_store = CertSource::new_from_cbor(&read_file(file)?)
+            .map_err(|e| format!("{file}: not a CBOR CA store: {e}"))?;
+        if store.is_some() {
+            // The anchors are the store's, already registered, so the CA store's certificates join
+            // the store's source and its partial paths are extended below.
+            cert_source.merge(&ca_store);
+        } else {
+            // The anchors came from --anchor or --ta-cbor, and the CA store's partial paths were
+            // found against whatever anchors it was made with, so they are all found again below.
+            cert_source = ca_store;
+            cert_source.clear_paths();
+        }
+    }
     for file in chain {
         for (i, bytes) in read_certs(file)?.into_iter().enumerate() {
             cert_source.push(CertFile {
@@ -99,8 +129,10 @@ pub fn add_trust(
         }
     }
     cert_source.initialize(cps)?;
-    cert_source.find_all_partial_paths(pe, cps);
-    pe.add_certificate_source(Box::new(cert_source));
+    // The anchors are registered by now. A store's partial paths are extended with those through
+    // the --chain certificates; a new source has all of its partial paths found.
+    cert_source.expand_partial_paths(pe, cps);
+    pe.set_certificate_source(cert_source);
 
     if !crls.is_empty() {
         let crl_source = MemoryCrlSource::new();
@@ -112,4 +144,8 @@ pub fn add_trust(
         pe.add_crl_source(Box::new(crl_source));
     }
     Ok(anchors_only)
+}
+/// The bytes of `file`, with its name in the error.
+fn read_file(file: &str) -> Result<Vec<u8>> {
+    std::fs::read(file).map_err(|e| format!("{file}: {e}").into())
 }

@@ -2,6 +2,27 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [0.1.0-rc.4] - 2026-12-11
+
+- `verify` and `cms verify` take `--ta-cbor`, a trust anchor store in CBOR, used instead of
+  `--store` and combined with `--anchor`, and `--cbor`, a CA store in CBOR with its partial paths,
+  as pittv3 writes them. With `--store`, the `--cbor` store's certificates join the store's;
+  otherwise it is used with the anchors named by `--anchor` or `--ta-cbor`.
+- `--chain` certificates join the store's certificate source, with its partial paths extended,
+  rather than being held in a source of their own, so a path can run through store certificates
+  and `--chain` certificates together: a signer whose issuer is given with `--chain` and whose
+  issuer's issuer is in the store now validates.
+- `verify` and `cms verify` take `--fetch`, which retrieves issuers the trust sources lack from
+  the certificates' AIA and SIA URIs. Both build and validate through certval's
+  `build_and_validate`. `cms verify` checks revocation as `verify` does: `--check-revocation`
+  (or the settings) turns it on, and status comes from `--crl`, the CRLs and OCSP responses the
+  message carries, and the network, where before it came from `--crl` only.
+- Logging: `RUST_LOG` filters certval's log messages to stderr, or `--logging-config` takes a
+  log4rs YAML file (`settings/log.yaml` is an example).
+- Ed25519 signatures are verified, in certificates, CRLs and SignedData, with certval's software
+  Ed25519 behind every `--crypto` choice (not with `--only` for a provider without it).
+- Requires certval 0.2.0-rc.6 and certval-cms 0.1.0-rc.4.
+
 ## [0.1.0-rc.3] - 2026-12-08
 
 - `list-crypto` lists the `--crypto` implementations the build offers, which follow the platform

@@ -30,6 +30,8 @@ use rand_core::UnwrapErr;
 use x509_cert::ext::pkix::SubjectKeyIdentifier;
 use x509_cert::Certificate;
 
+use certval::{HttpCertificateFetcher, NoFetcher};
+
 use crate::crypto::CryptoArgs;
 use crate::display;
 use crate::input::{read_certs, read_der};
@@ -48,12 +50,12 @@ pub enum Command {
     Verify(VerifyArgs),
 }
 
-pub fn run(command: &Command) -> Result<bool> {
+pub async fn run(command: &Command) -> Result<bool> {
     match command {
         Command::Encrypt(args) => encrypt(args),
         Command::Decrypt(args) => decrypt(args),
         Command::Sign(args) => sign(args),
-        Command::Verify(args) => verify(args),
+        Command::Verify(args) => verify(args).await,
     }
 }
 
@@ -588,9 +590,9 @@ pub struct VerifyArgs {
     #[arg(long, value_enum, default_value_t = Policy::AllMustVerify)]
     pub policy: Policy,
 
-    /// Trust anchor certificate, DER, or PEM holding one or more; repeatable. With this or
-    /// --store, each signer's certificate is validated; with neither, only the signatures are
-    /// verified
+    /// Trust anchor certificate, DER, or PEM holding one or more; repeatable. With this, --ta-cbor
+    /// or --store, each signer's certificate is validated; with none of them, only the signatures
+    /// are verified
     #[arg(long, value_name = "FILE", conflicts_with = "store")]
     pub anchor: Vec<String>,
 
@@ -599,25 +601,48 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub store: Option<String>,
 
+    /// Trust anchor store, CBOR, as pittv3 writes it (--generate --cbor-ta-store) or a certval trust
+    /// store provider serializes it. Combines with --anchor; used instead of --store
+    #[arg(long, value_name = "FILE", conflicts_with = "store")]
+    pub ta_cbor: Option<String>,
+
+    /// CA store, CBOR: CA certificates and their partial paths, as pittv3 writes it (--generate
+    /// --cbor) or a certval-stores crate carries it. With --store, its certificates join the
+    /// store's; otherwise it is used with the anchors named by --anchor or --ta-cbor. Needs one of
+    /// them
+    #[arg(long, value_name = "FILE")]
+    pub cbor: Option<String>,
+
     /// Certificate to consider, DER, or PEM holding one or more; repeatable: an intermediate CA
     /// beyond those the message contains, or a signer's certificate the message does not carry
     #[arg(long, value_name = "FILE")]
     pub chain: Vec<String>,
 
-    /// JSON certification path validation settings (policy, time of interest, revocation).
-    /// Revocation is checked against --crl only; nothing is fetched
+    /// JSON certification path validation settings (policy, time of interest, revocation)
     #[arg(long, value_name = "FILE")]
     pub settings: Option<String>,
 
-    /// CRL to consult when the settings check revocation, DER or PEM; repeatable
+    /// Check revocation status: against --crl and the CRLs and OCSP responses the message carries,
+    /// then over the network (CRLs and OCSP). Off unless asked for, as with openssl cms -verify; a
+    /// settings file can also turn it on
+    #[arg(long)]
+    pub check_revocation: bool,
+
+    /// CRL to consult when checking revocation, DER or PEM; repeatable. Consulted before any CRL or
+    /// OCSP responder a certificate names
     #[arg(long, value_name = "FILE")]
     pub crl: Vec<String>,
+
+    /// Fetch issuers a signer's path needs and the trust sources lack, from the URIs in the
+    /// certificates' authority and subject information access extensions
+    #[arg(long)]
+    pub fetch: bool,
 
     #[command(flatten)]
     pub crypto: CryptoArgs,
 }
 
-fn verify(args: &VerifyArgs) -> Result<bool> {
+async fn verify(args: &VerifyArgs) -> Result<bool> {
     let content_info = read_message(&args.input)?;
     let detached = args
         .content
@@ -625,15 +650,26 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
         .map(|file| std::fs::read(file).map_err(|e| format!("{file}: {e}")))
         .transpose()?;
 
-    let vet = !args.anchor.is_empty() || args.store.is_some();
-    let cps = trust::settings(args.settings.as_deref())?;
+    let vet = !args.anchor.is_empty() || args.ta_cbor.is_some() || args.store.is_some();
+    if args.cbor.is_some() && !vet {
+        return Err("--cbor needs trust anchors: --anchor, --ta-cbor or --store".into());
+    }
+    if args.fetch && !vet {
+        return Err("--fetch needs trust anchors: --anchor, --ta-cbor or --store".into());
+    }
+    let mut cps = trust::settings(args.settings.as_deref())?;
+    if args.check_revocation {
+        cps.set_check_revocation_status(true);
+    }
     let mut pe = args.crypto.pki_environment()?;
     if vet {
         trust::add_trust(
             &mut pe,
             &cps,
             &args.anchor,
+            args.ta_cbor.as_deref(),
             args.store.as_deref(),
+            args.cbor.as_deref(),
             &args.chain,
             &args.crl,
         )?;
@@ -658,12 +694,30 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
         Policy::FirstValid => SignerPolicy::FirstValid,
         Policy::ReportAll => SignerPolicy::ReportAll,
     };
-    let verified = env.verify_signed_data(
-        &content_info,
-        detached.as_deref(),
-        vet.then_some(&cps),
-        policy,
-    )?;
+    // Each signer's path is built and validated by certval's build_and_validate: the message's CA
+    // certificates join the trust sources, issuers are fetched with --fetch, and revocation, when
+    // checked, comes from --crl, the message's CRLs and OCSP responses, and the network.
+    let settings = vet.then_some(&cps);
+    let verified = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            settings,
+            policy,
+            &mut fetcher,
+        )
+        .await?
+    } else {
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            settings,
+            policy,
+            &mut NoFetcher,
+        )
+        .await?
+    };
 
     for signer in &verified.verified_signers {
         let validated = match &signer.vetting {
@@ -674,12 +728,6 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
             "signer {}: signature verified, {validated}",
             display::name(signer.certificate.tbs_certificate().subject())
         );
-        if !signer.message_ca_certificates.is_empty() {
-            println!(
-                "    the path used {} CA certificate(s) from the message",
-                signer.message_ca_certificates.len()
-            );
-        }
     }
     for (sid, e) in &verified.failed {
         println!("signer {}: {e}", signer_identifier(sid));

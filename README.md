@@ -69,14 +69,32 @@ path the sources can assemble is validated and reported, and a failure names the
 path 0: SignatureVerificationFailure
 ```
 
+Stores in CBOR, as pittv3 writes them (`--generate`, and `--generate --cbor-ta-store` for anchors)
+and the certval-stores crates carry them, are named with `--ta-cbor` for trust anchors, used instead
+of `--store` and combined with `--anchor`, and `--cbor` for CA certificates with their partial
+paths. With `--store`, the `--cbor` store's certificates join the store's; otherwise it is used with
+the anchors from `--anchor` or `--ta-cbor`. `--chain` certificates join the same pool, so a path may
+run through store certificates and `--chain` certificates together:
+
+```text
+$ certval verify --ta-cbor interop-ta.cbor --cbor interop-ca.cbor --chain WidePoint_ECA_9.der signer.der
+```
+
 `--settings FILE` takes certval's JSON path validation settings: the time of interest, the initial
 policy set, name constraint and key usage handling. Revocation is not checked unless
 `--check-revocation` (or a settings file) asks for it, as with `openssl verify`. `--crl FILE`
 (repeatable) names CRLs to consult first, as `openssl verify -CRLfile` does; beyond those, CRLs
-and OCSP responses are fetched over the network.
+and OCSP responses are fetched over the network. `--fetch` retrieves issuers the trust sources
+lack, from the certificates' AIA and SIA URIs, until a fetch turns up nothing new, so a store of
+anchors alone is enough.
 
 `--crypto` chooses the implementation that hashes and verifies signatures; see [Choosing the
 cryptography](#choosing-the-cryptography).
+
+certval logs what it does to stderr when `RUST_LOG` asks: `RUST_LOG=certval=info` shows each
+certificate's revocation status and whether a CRL or OCSP answered, `RUST_LOG=certval=debug` adds
+each URI fetched. `--logging-config FILE` takes a log4rs YAML file instead (`settings/log.yaml` is
+an example), for instance to log to a file. Both work with every command.
 
 ### `certval cms` encrypts, decrypts, signs and verifies
 
@@ -108,7 +126,9 @@ leaves out the last. `--detached` leaves the content out, `--include none` leave
 certificate out, and `--certfile` adds certificates such as intermediates. `verify` verifies each
 signer's signature, and with `--anchor` or `--store` validates its certificate too, through the CA
 certificates the message contains and any `--chain`; `--chain` also supplies a signer's certificate
-a message leaves out (`--include none`). `--content` names the content of a detached
+a message leaves out (`--include none`). `--fetch`, `--check-revocation` and `--crl` work as
+they do for `certval verify`; revocation also consults the CRLs and RFC 5940 OCSP responses the
+message carries. `--content` names the content of a detached
 signature. `--policy` decides which signers must verify: `all-must-verify` (the default), every
 signer; `first-valid`, at least one, stopping at the first that verifies; `report-all`, every signer
 checked and reported, with success only when every signer verified.

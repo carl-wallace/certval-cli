@@ -30,6 +30,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     about = "Inspect X.509 certificates, CRLs, OCSP responses and DER, validate certification paths, and issue test certificates, CRLs and OCSP responses"
 )]
 struct Cli {
+    /// log4rs YAML file configuring logging (settings/log.yaml is an example). Without it, RUST_LOG
+    /// filters what is logged to stderr, e.g. RUST_LOG=certval=info for each certificate's
+    /// revocation status and where it came from
+    #[arg(long, global = true, value_name = "FILE")]
+    logging_config: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -79,6 +85,18 @@ fn main() -> ExitCode {
     // Before the runtime starts, so no other thread exists yet.
     exit_quietly_on_broken_pipe();
     let cli = Cli::parse();
+    match &cli.logging_config {
+        Some(file) => {
+            if let Err(e) = log4rs::init_file(file, Default::default()) {
+                eprintln!("certval: failed to configure logging from {file}: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        // Nothing is logged unless RUST_LOG asks: env_logger's own default would print every
+        // crate's errors, such as cryptoki's for each mechanism a token does not support.
+        None => env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
+            .init(),
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -99,7 +117,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Asn1parse(args) => asn1parse::run(&args).map(|()| true),
         Command::Verify(args) => verify::run(&args).await,
         Command::Ocsp(args) => ocsp::run(&args).await.map(|()| true),
-        Command::Cms(command) => cms::run(&command),
+        Command::Cms(command) => cms::run(&command).await,
         Command::Cred(command) => cred::run(&command),
         Command::ListCrypto => crypto::list(),
         Command::Ca(command) => ca::run(&command),
