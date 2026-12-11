@@ -2,7 +2,7 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
-## [Unreleased]
+## [0.1.0-rc.4] - 2026-12-11
 
 - `verify` and `cms verify` take `--ta-cbor`, a trust anchor store in CBOR, used instead of
   `--store` and combined with `--anchor`, and `--cbor`, a CA store in CBOR with its partial paths,

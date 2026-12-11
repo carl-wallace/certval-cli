@@ -1,6 +1,6 @@
 [package]
 name = "certval-cli"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 description = """
 An openssl-style command-line tool for X.509 certificates, CRLs, OCSP and DER, with RFC 5280
 certification path validation by certval.
