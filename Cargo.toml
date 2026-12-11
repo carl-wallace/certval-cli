@@ -35,8 +35,8 @@ awslc-fips = ["certval-awslc/fips"]
 cryptokit = ["certval-security-framework/pqc"]
 
 [dependencies]
-certval = { version = "0.2.0-rc.5", features = ["remote", "rsa", "pqc"] }
-certval-cms = { version = "0.1.0-rc.3", features = ["pqc"] }
+certval = { version = "0.2.0-rc.6", features = ["remote", "rsa", "pqc", "eddsa"] }
+certval-cms = { version = "0.1.0-rc.4", features = ["pqc"] }
 certval-awslc = { version = "0.1.0-rc.2", default-features = false, features = ["cms"] }
 certval-pkcs11 = { version = "0.1.0-rc.1", features = ["cms"] }
 certval_stores_core = "0.1.0-rc.1"
@@ -61,6 +61,8 @@ spki = "0.8.1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 x509-cert = { version = "0.3.0", features = ["builder"] }
 x509-ocsp = { version = "=0.3.0-rc.1", features = ["builder", "std"] }
+env_logger = "0.11"
+log4rs = "1.4"
 
 [dev-dependencies]
 # The CMS tests put a key openssl made on a PKCS #11 token, which takes the private scalar.

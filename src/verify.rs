@@ -1,10 +1,10 @@
 //! `certval verify`: validate a certification path to a target certificate.
 //!
 //! Trust anchors come either from files named with `--anchor` or from a store compiled into the
-//! binary (`--store`). Intermediates come from `--chain` and, for a store that includes one, from the
-//! store's own CA certificates. CRLs named with `--crl` are consulted when revocation is checked.
-//! Every path the sources can assemble is validated and reported, and the command succeeds when at
-//! least one is valid.
+//! binary (`--store`). Intermediates come from `--chain`, for a store that includes one from the
+//! store's own CA certificates, and with `--fetch` from the network. CRLs named with `--crl` are
+//! consulted when revocation is checked, before the network. Every path the sources can assemble is
+//! validated and reported, and the command succeeds when at least one is valid.
 
 use crate::crypto::CryptoArgs;
 use crate::display;
@@ -26,6 +26,17 @@ pub struct Args {
     #[arg(long)]
     pub store: Option<String>,
 
+    /// Trust anchor store, CBOR, as pittv3 writes it (--generate --cbor-ta-store) or a certval trust
+    /// store provider serializes it. Combines with --anchor; used instead of --store
+    #[arg(long, value_name = "FILE", conflicts_with = "store")]
+    pub ta_cbor: Option<String>,
+
+    /// CA store, CBOR: CA certificates and their partial paths, as pittv3 writes it (--generate
+    /// --cbor) or a certval-stores crate carries it. With --store, its certificates join the
+    /// store's; otherwise it is used with the anchors named by --anchor or --ta-cbor
+    #[arg(long, value_name = "FILE")]
+    pub cbor: Option<String>,
+
     /// Intermediate CA certificate to consider, DER, or PEM holding one or more; repeatable
     #[arg(long, value_name = "FILE")]
     pub chain: Vec<String>,
@@ -44,6 +55,11 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub crl: Vec<String>,
 
+    /// Fetch issuers the trust sources lack, from the URIs in the certificates' authority and
+    /// subject information access extensions, until a fetch turns up nothing new
+    #[arg(long)]
+    pub fetch: bool,
+
     /// List the stores this binary contains, then exit
     #[arg(long)]
     pub list_stores: bool,
@@ -61,8 +77,10 @@ pub async fn run(args: &Args) -> Result<bool> {
     let Some(target) = &args.target else {
         return Err("a target certificate is required unless --list-stores is given".into());
     };
-    if args.anchor.is_empty() && args.store.is_none() {
-        return Err("name trust anchors with --anchor, or a store with --store".into());
+    if args.anchor.is_empty() && args.ta_cbor.is_none() && args.store.is_none() {
+        return Err(
+            "name trust anchors with --anchor or --ta-cbor, or a store with --store".into(),
+        );
     }
 
     let mut cps = trust::settings(args.settings.as_deref())?;
@@ -76,7 +94,9 @@ pub async fn run(args: &Args) -> Result<bool> {
         &mut pe,
         &cps,
         &args.anchor,
+        args.ta_cbor.as_deref(),
         args.store.as_deref(),
+        args.cbor.as_deref(),
         &args.chain,
         &args.crl,
     )?;
@@ -85,43 +105,66 @@ pub async fn run(args: &Args) -> Result<bool> {
         .map_err(|e| format!("{target}: not a certificate: {e:?}"))?;
     target_cert.parse_extensions(EXTS_OF_INTEREST);
 
-    // A threshold of 0 collects every path the sources can assemble. In a cross-certified
-    // community there is often more than one, and they need not reach the same verdict.
-    let mut paths = vec![];
-    match pe.get_paths_for_target(&target_cert, &mut paths, 0, toi) {
-        Ok(()) => {}
-        Err(certval::Error::PathValidation(
-            PathValidationStatus::InvalidNotAfterDate | PathValidationStatus::InvalidNotBeforeDate,
-        )) => {
-            println!("target is not valid at the time of interest ({toi})");
-            return Ok(false);
-        }
-        Err(e) => return Err(format!("{e:?}").into()),
+    // Every path the sources can assemble, not just the first that validates: in a cross-certified
+    // community there is often more than one, and they need not reach the same verdict. With
+    // --fetch, fetching goes on until a fetch turns up nothing new. Revocation is checked for each
+    // path as the settings ask, from --crl and then over the network.
+    let outcome = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        build_and_validate(
+            &mut pe,
+            &cps,
+            &target_cert,
+            StopAt::Exhausted,
+            &mut NoStapler,
+            &mut fetcher,
+        )
+        .await
+    } else {
+        build_and_validate(
+            &mut pe,
+            &cps,
+            &target_cert,
+            StopAt::Exhausted,
+            &mut NoStapler,
+            &mut NoFetcher,
+        )
+        .await
+    };
+
+    if let (true, Some(summary)) = (args.fetch, &outcome.summary) {
+        println!(
+            "fetched {} URI(s) over {} pass(es), adding {} certificate(s)",
+            summary.uris_requested, summary.attempts, summary.certificates_added
+        );
     }
-    if paths.is_empty() {
+    if outcome.target_rejected.is_some() {
+        println!("target is not valid at the time of interest ({toi})");
+        return Ok(false);
+    }
+    if outcome.tried.is_empty() {
         println!("no candidate paths to a trust anchor");
-        if anchors_only && args.chain.is_empty() {
-            println!("the store includes anchors only; name intermediates with --chain");
+        if let Some(e) = &outcome.no_paths {
+            println!("the builder reported: {e:?}");
+        }
+        if anchors_only && args.chain.is_empty() && !args.fetch {
+            println!(
+                "the store includes anchors only; name intermediates with --chain, or use --fetch"
+            );
         }
         return Ok(false);
     }
 
-    let mut any_valid = false;
-    for (i, path) in paths.iter_mut().enumerate() {
-        let mut cpr = CertificationPathResults::new();
-        let result = validate_path_rfc5280(&pe, &cps, path, &mut cpr);
-        if result.is_ok() && cps.get_check_revocation_status() {
-            let _ = check_revocation(&pe, &cps, path, &mut cpr).await;
-        }
-        let status = cpr
+    for (i, tried) in outcome.tried.iter().enumerate() {
+        let status = tried
+            .results
             .get_validation_status()
             .map(|s| format!("{s:?}"))
-            .unwrap_or_else(|| format!("{result:?}"));
+            .unwrap_or_else(|| format!("{:?}", tried.outcome));
         println!("path {i}: {status}");
-        print_path(path);
-        any_valid |= cpr.get_validation_status() == Some(PathValidationStatus::Valid);
+        print_path(&tried.path);
     }
-    Ok(any_valid)
+    Ok(outcome.is_valid())
 }
 
 /// Prints a path from its anchor down to the target, one subject per line.

@@ -294,3 +294,41 @@ fn list_crypto_lists_the_implementations_built_in() {
         "{out}"
     );
 }
+
+/// The Ed25519 files carried in `tests/examples/ed25519`, unlike the rust-pki ones above.
+fn ed25519(name: &str) -> String {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/ed25519/").to_owned() + name
+}
+
+#[test]
+fn verify_validates_an_ed25519_path() {
+    let (code, out, _) = certval(&[
+        "verify",
+        "--anchor",
+        &ed25519("root.der"),
+        &ed25519("signer.der"),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("path 0: Valid"), "{out}");
+}
+
+#[test]
+fn cms_verify_validates_an_ed25519_signer() {
+    let (code, out, err) = certval(&[
+        "cms",
+        "verify",
+        "--in",
+        &ed25519("signed.der"),
+        "--anchor",
+        &ed25519("root.der"),
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("certificate validated"), "{out}");
+}
+
+#[test]
+fn cms_verify_fetch_needs_trust_anchors() {
+    let (code, _, err) = certval(&["cms", "verify", "--in", &ed25519("signed.der"), "--fetch"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--fetch needs trust anchors"), "{err}");
+}
