@@ -92,7 +92,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-        None => env_logger::init(),
+        // Nothing is logged unless RUST_LOG asks: env_logger's own default would print every
+        // crate's errors, such as cryptoki's for each mechanism a token does not support.
+        None => env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
+            .init(),
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
