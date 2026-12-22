@@ -677,18 +677,7 @@ async fn verify(args: &VerifyArgs) -> Result<bool> {
     let mut env: CmsEnvironment = args.crypto.cms_environment(pe);
     // --chain certificates are also where a signer's certificate is found when the message does
     // not carry it, as when it was signed with --include none.
-    if !args.chain.is_empty() {
-        let mut certificates = vec![];
-        for file in &args.chain {
-            for bytes in read_certs(file)? {
-                certificates.push(
-                    Certificate::from_der(&bytes)
-                        .map_err(|e| format!("{file}: not a certificate: {e}"))?,
-                );
-            }
-        }
-        env.add_signer_certificate_source(ChainCertificates(certificates));
-    }
+    add_chain_signers(&mut env, &args.chain)?;
     let policy = match args.policy {
         Policy::AllMustVerify => SignerPolicy::AllMustVerify,
         Policy::FirstValid => SignerPolicy::FirstValid,
@@ -747,6 +736,25 @@ async fn verify(args: &VerifyArgs) -> Result<bool> {
         }
     }
     Ok(accepted)
+}
+
+/// Offers the certificates in `chain`'s files as signers' certificates, for a message that does
+/// not carry its signer's certificate.
+pub(crate) fn add_chain_signers(env: &mut CmsEnvironment, chain: &[String]) -> Result<()> {
+    if chain.is_empty() {
+        return Ok(());
+    }
+    let mut certificates = vec![];
+    for file in chain {
+        for bytes in read_certs(file)? {
+            certificates.push(
+                Certificate::from_der(&bytes)
+                    .map_err(|e| format!("{file}: not a certificate: {e}"))?,
+            );
+        }
+    }
+    env.add_signer_certificate_source(ChainCertificates(certificates));
+    Ok(())
 }
 
 /// The --chain certificates as a source of signers' certificates.

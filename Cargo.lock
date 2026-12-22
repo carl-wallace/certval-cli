@@ -359,6 +359,7 @@ dependencies = [
  "certval-openssl",
  "certval-pkcs11",
  "certval-security-framework",
+ "certval-tsp",
  "certval_stores_core",
  "certval_stores_fpki",
  "certval_stores_webpki_root_certs",
@@ -383,6 +384,7 @@ dependencies = [
  "tokio",
  "x509-cert",
  "x509-ocsp",
+ "x509-tsp",
 ]
 
 [[package]]
@@ -498,6 +500,23 @@ dependencies = [
  "spki",
  "x509-cert",
  "zeroize",
+]
+
+[[package]]
+name = "certval-tsp"
+version = "0.1.0"
+source = "git+https://github.com/carl-wallace/certval-tsp?branch=main#a08437bbd9b3bca880833cefe2df552b2419d059"
+dependencies = [
+ "certval",
+ "certval-cms",
+ "cms",
+ "const-oid",
+ "der",
+ "getrandom 0.4.3",
+ "reqwest",
+ "sha1",
+ "x509-cert",
+ "x509-tsp",
 ]
 
 [[package]]
@@ -691,6 +710,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cmpv2"
+version = "0.3.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f1447c225395762423ec0a0c319a2ecdba87256baf4a9d9648cb220c0fc2736"
+dependencies = [
+ "crmf",
+ "der",
+ "spki",
+ "x509-cert",
+]
+
+[[package]]
 name = "cms"
 version = "0.3.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -769,6 +800,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crmf"
+version = "0.3.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "691ea00e3a867032ecfaadf82040e2c204ea007e9845eb2f723ddfb31808ba57"
+dependencies = [
+ "cms",
+ "der",
+ "spki",
+ "x509-cert",
 ]
 
 [[package]]
@@ -3560,6 +3603,18 @@ dependencies = [
  "rand_core 0.10.1",
  "signature",
  "spki",
+ "x509-cert",
+]
+
+[[package]]
+name = "x509-tsp"
+version = "0.2.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a37a884245847754119708e7716365a6cf94bb227b9c7892303184b143463da1"
+dependencies = [
+ "cmpv2",
+ "cms",
+ "der",
  "x509-cert",
 ]
 

@@ -15,6 +15,7 @@ mod input;
 mod ocsp;
 mod req;
 mod trust;
+mod ts;
 mod verify;
 mod x509;
 
@@ -65,6 +66,9 @@ enum Command {
     Ca(ca::Command),
     /// Make a certificate request, or a self-signed certificate, with a key that has no certificate
     Req(req::Args),
+    /// Request a timestamp from a timestamp authority (RFC 3161)
+    #[command(subcommand)]
+    Ts(ts::Command),
 }
 
 /// Restores the default action for SIGPIPE, which Rust programs otherwise ignore, so that output
@@ -122,6 +126,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::ListCrypto => crypto::list(),
         Command::Ca(command) => ca::run(&command),
         Command::Req(args) => req::run(&args),
+        Command::Ts(command) => ts::run(&command).await,
     };
     match outcome {
         Ok(true) => ExitCode::SUCCESS,

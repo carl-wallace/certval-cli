@@ -2,6 +2,14 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [Unreleased]
+
+- `ts request` requests a timestamp from an RFC 3161 authority and verifies the response,
+  `ts query` writes a request without sending it, and `ts verify` verifies a saved response or
+  token over a file, a digest or the request it answers, through certval-tsp (a git dependency
+  until it is published). `--chain` certificates can supply the authority's certificate when the
+  token does not carry it.
+
 ## [0.1.0-rc.4] - 2026-12-11
 
 - `verify` and `cms verify` take `--ta-cbor`, a trust anchor store in CBOR, used instead of
