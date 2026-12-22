@@ -13,6 +13,11 @@
 #            content with and without signed attributes, the messageDigest, signingTime and
 #            content-type attributes, a digestAlgorithm the signature algorithm does not use,
 #            detached content, and signers whose certificates do not lead to the test CA
+#   ts       openssl requests a timestamp and answers it as the authority, one field of the
+#            response is changed, certval ts verify checks it as the answer to the request: the
+#            status, the token's signature, the TSTInfo's imprint, nonce, genTime, policy and
+#            serial number, the ESSCertIDv2 attribute, the eContentType, and an authority whose
+#            certificate does not lead to the test CA
 #
 # A test CA and keys are made with openssl in WORKDIR, as scripts/openssl-interop.sh makes them.
 # ML-DSA needs openssl 3.5, and ML-KEM in CMS 3.6; with an older openssl those cases are left
@@ -48,7 +53,7 @@
 #
 # Usage:
 #   scripts/openssl-tamper.sh [-c CERTVAL] [-s OPENSSL] [-w WORKDIR] [--crypto LIST]
-#                             [--ops decrypt,verify]
+#                             [--ops decrypt,verify,ts]
 #                             [--pkcs11-module FILE] [--pkcs11-token LABEL] [--pkcs11-pin PIN]
 #                             [--log FILE] [--archive] [--fips-lib-dir DIR]
 #
@@ -59,7 +64,8 @@
 #                     $TMPDIR
 #   --crypto LIST     the --crypto choices to run; defaults to every one the binary offers, without
 #                     pkcs11 when no module is named
-#   --ops LIST        run only these operations
+#   --ops LIST        run only these operations; ts is left out of the default when the certval
+#                     binary has no `ts` command
 #   --pkcs11-module, --pkcs11-token, --pkcs11-pin
 #                     the module, token label and user PIN for pkcs11; default to
 #                     $CERTVAL_PKCS11_MODULE, $CERTVAL_PKCS11_TOKEN_LABEL and
@@ -93,7 +99,7 @@ CERTVAL=${CERTVAL:-certval}
 OPENSSL=${OPENSSL:-openssl}
 WORK=
 CRYPTOS=
-OPS=decrypt,verify
+OPS=
 PKCS11_MODULE=${CERTVAL_PKCS11_MODULE:-}
 PKCS11_TOKEN=${CERTVAL_PKCS11_TOKEN_LABEL:-}
 PKCS11_PIN=${CERTVAL_PKCS11_USER_PIN:-}
@@ -125,7 +131,7 @@ while [ $# -gt 0 ]; do
 done
 
 for op in $(printf '%s\n' "$OPS" | tr ',' ' '); do
-    case $op in decrypt|verify) ;; *) echo "unknown operation: $op" >&2; usage ;; esac
+    case $op in decrypt|verify|ts) ;; *) echo "unknown operation: $op" >&2; usage ;; esac
 done
 
 command -v "$CERTVAL" >/dev/null || { echo "certval not found: $CERTVAL" >&2; exit 2; }
@@ -211,6 +217,16 @@ for c in $(printf '%s\n' "$CRYPTOS" | tr ',' ' '); do
     case ",$offered," in *",$c,"*) ;; *) echo "$CERTVAL does not offer --crypto $c (it offers $offered)" >&2; exit 2 ;; esac
 done
 BACKENDS=$(printf '%s\n' "$CRYPTOS" | tr ',' ' ')
+
+HAS_TS=0
+certval ts verify -h >/dev/null 2>&1 && HAS_TS=1
+if [ -z "$OPS" ]; then
+    OPS=decrypt,verify
+    if [ "$HAS_TS" = 1 ]; then OPS=$OPS,ts; else echo "certval has no ts command: ts left out"; fi
+fi
+case ",$OPS," in
+    *,ts,*) [ "$HAS_TS" = 1 ] || { echo "$CERTVAL has no ts command" >&2; exit 2; } ;;
+esac
 
 wanted() { case ",$OPS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
@@ -491,6 +507,12 @@ every_cell() {
 
 DECLINED='not performed by this implementation'
 UNDECODABLE='not a CMS message'
+# ts reports a timestamp it cannot decode in these words.
+UNDECODABLE_TS='not a timestamp token'
+
+# cv_said: what certval said about the last run: stderr, or stdout when stderr is empty, as for
+# ts verify, which reports a timestamp that did not verify on stdout.
+cv_said() { if [ -s "$CV_ERR" ]; then cat "$CV_ERR"; else cat "$CV_OUT"; fi; }
 
 # run_both BACKEND ARGS...: runs certval ARGS with --crypto BACKEND and --only, and again without
 # --only when the choice declines. Sets RAN to only, all or declined (both declined), and
@@ -502,11 +524,11 @@ run_both() {
     [ "$b" != pkcs11 ] || cargs+=("${P11_ARGS[@]}")
     RAN=only
     if cv "$@" "${cargs[@]}" --only; then return 0; fi
-    contains "$(cat "$CV_ERR")" "$DECLINED" || return 1
+    contains "$(cv_said)" "$DECLINED" || return 1
     [ "$b" != software ] || { RAN=declined; return 1; }
     RAN=all
     if cv "$@" "${cargs[@]}"; then return 0; fi
-    contains "$(cat "$CV_ERR")" "$DECLINED" && RAN=declined
+    contains "$(cv_said)" "$DECLINED" && RAN=declined
     return 1
 }
 
@@ -519,7 +541,7 @@ control() {
     if [ "$RAN" = declined ]; then
         outcome=no; note "$b" "$outcome" "control: $LAST_CMD"$'\n'"$(cat "$CV_ERR")"
     else
-        outcome=CTRL; note "$b" "$outcome" "control: $LAST_CMD"$'\n'"$(cat "$CV_ERR")${CHECK_MSG:+$'\n'$CHECK_MSG}"
+        outcome=CTRL; note "$b" "$outcome" "control: $LAST_CMD"$'\n'"$(cv_said)${CHECK_MSG:+$'\n'$CHECK_MSG}"
     fi
     CHECK_MSG=; record "$b" "$outcome"
     return 1
@@ -535,11 +557,11 @@ refusal() {
         note "$b" "$outcome" "$LAST_CMD"$'\n'"$(cat "$CV_OUT")"
         record "$b" "$outcome"; return
     fi
-    err=$(cat "$CV_ERR")
+    err=$(cv_said)
     printf '%s\t%s\t%s\t%s\t%s\n' "$OP" "$CASE" "$b" "$RAN" "$err" >> "$REASONS"
     if [ "$RAN" = declined ]; then
         outcome=no; note "$b" "$outcome" "$LAST_CMD"$'\n'"$err"
-    elif contains "$err" "$UNDECODABLE"; then
+    elif contains "$err" "$UNDECODABLE" || contains "$err" "$UNDECODABLE_TS"; then
         outcome=DECODE; note "$b" "$outcome" "$LAST_CMD"$'\n'"$err"
     elif ! printf '%s\n' "$err" | grep -Eq -- "$expect"; then
         outcome=REASON; note "$b" "$outcome" "$LAST_CMD"$'\n'"expected: $expect"$'\n'"got: $err"
@@ -761,6 +783,145 @@ if wanted verify; then
         "$SIG_FAILED|PathValidationError" none -nodetach -md sha256
     verify_case "p256 signer from another CA" p256:p256-from-other \
         "PathValidationError|path" none -nodetach -md sha256
+fi
+
+# ---- ts: openssl requests and answers, the response is broken, certval verifies
+
+# openssl's authority, answering under TS_POLICY with an ESSCertIDv2 attribute.
+TS_POLICY=1.3.6.1.4.1.37623.99.1
+if wanted ts; then
+    {
+        printf '[tsa]\ndefault_tsa = tsa1\n[tsa1]\nserial = %s\ncrypto_device = builtin\n' "$(windows_path "$PKI/tsa.serial")"
+        printf 'signer_digest = sha256\ndefault_policy = %s\ndigests = sha256, sha384, sha512\n' "$TS_POLICY"
+        printf 'accuracy = secs:1\nordering = no\ntsa_name = yes\ness_cert_id_chain = no\ness_cert_id_alg = sha256\n'
+    } > "$PKI/ts.cnf"
+    echo 01 > "$PKI/tsa.serial"
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' > "$PKI/tsa.ext"
+    for k in $RSA_KEYS $EC_KEYS; do
+        ossl x509 -req -in "$k.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile tsa.ext -out "tsa-$k.crt" 2>/dev/null
+    done
+    ossl x509 -req -in p256.csr -CA other.crt -CAkey other.key -CAcreateserial -days 2 \
+        -extfile tsa.ext -out tsa-p256-from-other.crt 2>/dev/null
+fi
+
+# tst_mutate FILE MODE WHICH PATTERN AFTER POSITION [VALUE]: mutate, for a field of the TSTInfo,
+# which asn1parse shows only as the eContent's OCTET STRING: finds that OCTET STRING, parses inside
+# it with -strparse, and changes the octet at POSITION within the field found there, the first or
+# last (WHICH) holding PATTERN after the first line holding AFTER when one is given.
+tst_mutate() {
+    local file=$1 mode=$2 which=$3 pattern=$4 after=$5 position=$6 value=${7:-} hdr inner base at old
+    hdr=$("$OPENSSL" asn1parse -inform DER -in "$file" | awk '
+        seen && index($0, "OCTET STRING") {
+            split($0, f, ":"); o = f[1] + 0
+            match($0, /hl= *[0-9]+/); h = substr($0, RSTART + 3, RLENGTH - 3) + 0
+            print o " " h; exit
+        }
+        index($0, ":id-smime-ct-TSTInfo") { seen = 1 }')
+    [ -n "$hdr" ] || return 1
+    read -r hdr base <<< "$hdr"
+    base=$((hdr + base))
+    inner=$("$OPENSSL" asn1parse -inform DER -in "$file" -strparse "$hdr" | awk -v p="$pattern" -v a="$after" -v w="$which" '
+        a != "" && !seen { if (index($0, a)) seen = 1; next }
+        index($0, p) {
+            split($0, f, ":"); o = f[1] + 0
+            match($0, /hl= *[0-9]+/); h = substr($0, RSTART + 3, RLENGTH - 3) + 0
+            match($0, / l= *[0-9]+/); l = substr($0, RSTART + 3, RLENGTH - 3) + 0
+            r = (o + h) " " l
+            if (w == "first") { print r; exit }
+        }
+        END { if (w == "last" && r != "") print r }')
+    [ -n "$inner" ] || return 1
+    # shellcheck disable=SC2034 # AT and LEN are read by the POSITION expression
+    read -r AT LEN <<< "$inner"
+    AT=$((base + AT))
+    at=$((position))
+    old=$(octet "$file" "$at")
+    case $mode in
+        flip) value=$(printf '%02x' $((0x$old ^ 1))) ;;
+        set) ;;
+    esac
+    poke "$file" "$at" "$value"
+    CHANGE="octet $at (TSTInfo's $which \"$pattern\"${after:+ after \"$after\"}): $old -> $value"
+    lognote "$CHANGE"
+}
+
+certval_ts_verified() {
+    if grep -qx 'Verified' "$CV_OUT"; then return 0; fi
+    CHECK_MSG="certval: $(cat "$CV_OUT")"; return 1
+}
+
+# ts_case CASE KEY EXPECT MUTATION: openssl answers a request with KEY's key and authority
+# certificate (KEY may name another certificate as KEY:CERT); MUTATION, mutate's arguments after
+# the file, or tst_mutate's after "tst", breaks a copy. With "none" nothing is broken: CERT is
+# tsa-KEY-from-CA, and the control validates against CA's certificate where the broken run
+# validates against the test CA's.
+ts_case() {
+    CASE=$1; local key=${2%%:*} cert=${2#*:} expect=$3 mutation=$4
+    [ "$cert" != "$2" ] || cert=tsa-$key
+    logcase "$OP  $CASE"
+    local err control=$WORK/control.der broken=$WORK/broken.der query=$WORK/ts.tsq b
+    if ! err=$(ossl ts -query -data "$MSG" -sha256 -cert -out "$query" 2>&1); then
+        every_cell OSSL "openssl ts -query: $err"; return
+    fi
+    if ! err=$(ossl ts -reply -config "$(windows_path "$PKI/ts.cnf")" -queryfile "$query" \
+            -inkey "$key.key" -signer "$cert.crt" -out "$control" 2>&1); then
+        every_cell OSSL "openssl ts -reply -signer $cert.crt: $err"; return
+    fi
+    cp "$control" "$broken"
+    case $mutation in
+        none)
+            archive "the response is unchanged; the control validates against ${cert#*-from-}.crt, the broken run against ca.crt" \
+                "$control" "$query" "$PKI/$cert.crt" "$PKI/${cert#*-from-}.crt" "$PKI/ca.crt" ;;
+        tst\ *)
+            # shellcheck disable=SC2086
+            if ! eval tst_mutate '"$broken"' ${mutation#tst }; then
+                every_cell NOFIELD "not found: $mutation"; return
+            fi
+            archive "$CHANGE" "$control" "$broken" "$query" ;;
+        *)
+            # shellcheck disable=SC2086
+            if ! eval mutate '"$broken"' $mutation; then
+                every_cell NOFIELD "not found: $mutation"; return
+            fi
+            archive "$CHANGE" "$control" "$broken" "$query" ;;
+    esac
+    local anchor=$PKI/ca.crt
+    [ "$mutation" != none ] || anchor=$PKI/${cert#*-from-}.crt
+    for b in $BACKENDS; do
+        # certval holds no key here: a token's signature is verified with its certificate's key.
+        if [ "$b" = pkcs11 ]; then record "$b" n/a; continue; fi
+        control "$b" certval_ts_verified ts verify --query "$query" --anchor "$anchor" --in "$control" || continue
+        refusal "$b" "$expect" ts verify --query "$query" --anchor "$PKI/ca.crt" --in "$broken"
+    done
+}
+
+if wanted ts; then
+    OP=ts
+    echo "== ts (openssl requests and answers, the response is broken, certval verifies)"
+    # The status is the response's first INTEGER; the token's signature its last OCTET STRING
+    # (one SignerInfo, no unsigned attributes).
+    ts_case "p256 status rejection" p256 "status is 2, not granted" \
+        "set first 'INTEGER' '' AT 02"
+    ts_case "rsa2048 signature" rsa2048 "$SIG_FAILED" "flip last 'OCTET STRING' '' AT+LEN-1"
+    ts_case "p256 signature" p256 "$SIG_FAILED" "flip last 'OCTET STRING' '' AT+LEN-1"
+    ts_case "p384 signature" p384 "$SIG_FAILED" "flip last 'OCTET STRING' '' AT+LEN-1"
+    ts_case "p256 imprint" p256 "messageImprint is not the digest" \
+        "tst flip first 'OCTET STRING' '' AT+LEN-1"
+    # The nonce is the TSTInfo's last INTEGER: after the version, the serial number and accuracy.
+    ts_case "p256 nonce" p256 "does not carry the nonce" "tst flip last 'INTEGER' '' AT+LEN-1"
+    # The year's last digit, one later: a genTime in the future, refused before the signature.
+    ts_case "p256 genTime" p256 "is in the future" "tst flip first 'GENERALIZEDTIME' '' AT+3"
+    ts_case "p256 policy" p256 "$DIGEST_FAILED" "tst flip first 'OBJECT' '' AT+LEN-1"
+    # The serial number is the TSTInfo's first INTEGER after the imprint.
+    ts_case "p256 serial number" p256 "$DIGEST_FAILED" "tst flip first 'INTEGER' 'OCTET STRING' AT+LEN-1"
+    # certval-cms checks the attribute against the signer's certificate before the signature, so the
+    # change is refused as an attribute that names another certificate.
+    ts_case "p256 ESSCertIDv2 attribute" p256 "does not identify the signer's certificate" \
+        "flip first 'OCTET STRING' ':id-smime-aa-signingCertificateV2' AT+LEN-1"
+    ts_case "p256 eContentType" p256 "content-type attribute|not id-ct-TSTInfo" \
+        "set first ':id-smime-ct-TSTInfo' '' AT+LEN-1 02"
+    ts_case "p256 authority from another CA" p256:tsa-p256-from-other "PathValidationError|path" none
 fi
 
 # ---- the matrix

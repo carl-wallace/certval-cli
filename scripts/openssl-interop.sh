@@ -25,6 +25,16 @@
 #   req      certval req signs a certificate request, which openssl req -verify accepts, and with
 #            --x509 a self-signed certificate, which openssl verify accepts: each RSA, EC and ML-DSA
 #            key, RSA also with PSS. pkcs11 is n/a: req takes no key on a token yet
+#   ts       openssl makes a timestamp request and answers it as the authority (openssl ts -query
+#            and -reply), certval ts verify verifies the response and openssl ts -verify agrees: an
+#            authority for each RSA and EC key, with each imprint digest, as the answer to the
+#            request, over the message and over its digest, with a v1 (SHA-1) ESSCertID, a
+#            requested policy, no nonce, without the authority's certificate (given with --chain),
+#            and the token alone. ML-DSA authorities are left out: openssl ts cannot sign with
+#            ML-DSA. pkcs11 is n/a: certval holds no key, the token's signature is verified.
+#            And the other way round: certval ts query makes the request (each digest, a policy,
+#            no nonce, no certReq), openssl answers it, and openssl ts -verify and certval ts
+#            verify both accept the response
 #
 # A test CA and keys are made with openssl in WORKDIR. ML-DSA needs openssl 3.5, and ML-KEM in CMS
 # 3.6; with an older openssl those cases are left out and the summary says so. One case is not
@@ -60,7 +70,7 @@
 #
 # Usage:
 #   scripts/openssl-interop.sh [-c CERTVAL] [-s OPENSSL] [-w WORKDIR] [--crypto LIST]
-#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req]
+#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req,ts]
 #                              [--pkcs11-module FILE] [--pkcs11-token LABEL] [--pkcs11-pin PIN]
 #                              [--log FILE] [--fips-lib-dir DIR]
 #
@@ -72,7 +82,8 @@
 #   --crypto LIST     the --crypto choices to run; defaults to every one the binary offers, without
 #                     pkcs11 when no module is named
 #   --ops LIST        run only these operations; issue, crl and ocsp are left out of the default
-#                     when the certval binary has no `ca` command, and req when it has no `req`
+#                     when the certval binary has no `ca` command, req when it has no `req`, and ts
+#                     when it has no `ts`
 #   --pkcs11-module, --pkcs11-token, --pkcs11-pin
 #                     the module, token label and user PIN for pkcs11; default to
 #                     $CERTVAL_PKCS11_MODULE, $CERTVAL_PKCS11_TOKEN_LABEL and
@@ -213,16 +224,22 @@ HAS_CA=0
 certval ca -h >/dev/null 2>&1 && HAS_CA=1
 HAS_REQ=0
 certval req -h >/dev/null 2>&1 && HAS_REQ=1
+HAS_TS=0
+certval ts verify -h >/dev/null 2>&1 && HAS_TS=1
 if [ -z "$OPS" ]; then
     OPS=decrypt,encrypt,sign,verify
     if [ "$HAS_CA" = 1 ]; then OPS=$OPS,issue,crl,ocsp; else echo "certval has no ca command: issue, crl and ocsp left out"; fi
     if [ "$HAS_REQ" = 1 ]; then OPS=$OPS,req; else echo "certval has no req command: req left out"; fi
+    if [ "$HAS_TS" = 1 ]; then OPS=$OPS,ts; else echo "certval has no ts command: ts left out"; fi
 fi
 case ",$OPS," in
     *,issue,*|*,crl,*|*,ocsp,*) [ "$HAS_CA" = 1 ] || { echo "$CERTVAL has no ca command for issue, crl or ocsp" >&2; exit 2; } ;;
 esac
 case ",$OPS," in
     *,req,*) [ "$HAS_REQ" = 1 ] || { echo "$CERTVAL has no req command" >&2; exit 2; } ;;
+esac
+case ",$OPS," in
+    *,ts,*) [ "$HAS_TS" = 1 ] || { echo "$CERTVAL has no ts command" >&2; exit 2; } ;;
 esac
 
 wanted() { case ",$OPS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
@@ -488,6 +505,8 @@ attempt() {
         record "$b" "$outcome"; return
     fi
     only_err=$(cat "$CV_ERR")
+    # ts verify reports a timestamp that did not verify on stdout, with nothing on stderr.
+    [ -n "$only_err" ] || only_err=$(cat "$CV_OUT")
     if [ "$expect" = unsupported ]; then
         record "$b" unsupported; return
     fi
@@ -500,7 +519,7 @@ attempt() {
     elif contains "$only_err" 'not performed by this implementation'; then
         outcome=no; note "$b" "$outcome" "$LAST_CMD"$'\n'"$only_err"
     else
-        outcome=FAIL; note "$b" "$outcome" "$LAST_CMD"$'\n'"with --only: $only_err"$'\n'"without: $(cat "$CV_ERR")"
+        outcome=FAIL; note "$b" "$outcome" "$LAST_CMD"$'\n'"with --only: $only_err"$'\n'"without: $(cat "$CV_ERR")$([ -s "$CV_ERR" ] || cat "$CV_OUT")"
     fi
     record "$b" "$outcome"
 }
@@ -916,6 +935,158 @@ if wanted req; then
     done
 fi
 
+# ---- ts: openssl requests and answers as the authority, certval verifies, openssl agrees
+
+# openssl's authority: a section per ESSCertID algorithm. Each response is answered under the
+# default policy unless the request names the other one.
+TS_POLICY=1.3.6.1.4.1.37623.99.1
+TS_OTHER_POLICY=1.3.6.1.4.1.37623.99.2
+ts_config() {
+    printf '[tsa]\ndefault_tsa = ess_v2\n'
+    local section alg
+    for section in ess_v2:sha256 ess_v1:sha1; do
+        alg=${section#*:}
+        printf '[%s]\nserial = %s\ncrypto_device = builtin\nsigner_digest = sha256\n' "${section%%:*}" "$(windows_path "$PKI/tsa.serial")"
+        printf 'default_policy = %s\nother_policies = %s\ndigests = sha256, sha384, sha512\n' "$TS_POLICY" "$TS_OTHER_POLICY"
+        printf 'accuracy = secs:1\nordering = no\ntsa_name = yes\ness_cert_id_chain = no\ness_cert_id_alg = %s\n' "$alg"
+    done
+}
+
+# certval_ts_verified: certval said Verified, and openssl ts -verify, given TS_OSSL_ARGS (what the
+# response is checked over), agrees.
+TS_OSSL_ARGS=()
+certval_ts_verified() {
+    local out
+    if ! grep -qx 'Verified' "$CV_OUT"; then
+        CHECK_MSG="certval: $(cat "$CV_OUT")"; return 1
+    fi
+    if ! out=$(ossl ts -verify -in "$WORK/ts.tsr" "${TS_OSSL_ARGS[@]}" -CAfile ca.crt -untrusted "$TSA_CERT" 2>&1); then
+        CHECK_MSG="openssl ts -verify: $out"; return 1
+    fi
+    if ! contains "$out" 'Verification: OK'; then
+        CHECK_MSG="openssl ts -verify: $out"; return 1
+    fi
+}
+
+# ts_case CASE TSA_KEY QUERY_ARGS REPLY_ARGS CERTVAL_ARGS: QUERY_ARGS, REPLY_ARGS and CERTVAL_ARGS
+# are space-separated strings; CERTVAL_ARGS names what certval checks the response over, with
+# @tsr, @tsq and @digest standing for the response, the request and the message's digest under
+# QUERY_ARGS's algorithm. TS_OSSL_ARGS says the same to openssl.
+ts_case() {
+    CASE=$1; local key=$2 qargs=$3 rargs=$4 cargs=$5 err b d=sha256 a
+    TSA_CERT=tsa-$key.crt
+    logcase "$OP  $CASE"
+    case " $qargs " in *" -sha384 "*) d=sha384 ;; *" -sha512 "*) d=sha512 ;; esac
+    # shellcheck disable=SC2086
+    if ! err=$(ossl ts -query -data "$MSG" $qargs -out "$WORK/ts.tsq" 2>&1); then
+        openssl_cannot "openssl ts -query $qargs: $err"; return
+    fi
+    # shellcheck disable=SC2086
+    if ! err=$(ossl ts -reply -config "$(windows_path "$PKI/ts.cnf")" -queryfile "$WORK/ts.tsq" \
+            -inkey "$key.key" -signer "$TSA_CERT" $rargs -out "$WORK/ts.tsr" 2>&1); then
+        openssl_cannot "openssl ts -reply $rargs: $err"; return
+    fi
+    local digest i
+    digest=$(ossl dgst "-$d" -r "$MSG" | cut -d' ' -f1)
+    # openssl's -digest takes the digest too.
+    for i in "${!TS_OSSL_ARGS[@]}"; do
+        [ "${TS_OSSL_ARGS[$i]}" != @digest ] || TS_OSSL_ARGS[$i]=$digest
+    done
+    case " $cargs " in
+        *" @tok "*)
+            if ! err=$(ossl ts -reply -in "$WORK/ts.tsr" -token_out -out "$WORK/ts.tok" 2>&1); then
+                openssl_cannot "openssl ts -reply -token_out: $err"; return
+            fi ;;
+    esac
+    local args=()
+    for a in $cargs; do
+        case $a in
+            @tsr) args+=("$WORK/ts.tsr") ;;
+            @tsq) args+=("$WORK/ts.tsq") ;;
+            @tok) args+=("$WORK/ts.tok") ;;
+            @digest) args+=("$digest") ;;
+            *) args+=("$a") ;;
+        esac
+    done
+    for b in $BACKENDS; do
+        # certval holds no key here: a token's signature is verified with its certificate's key.
+        [ "$b" != pkcs11 ] || { record "$b" n/a; continue; }
+        attempt "$b" ok certval_ts_verified ts verify "${args[@]}" --anchor "$PKI/ca.crt"
+    done
+}
+
+# certval_query_answered: certval ts query wrote WORK/ts.tsq; openssl answers it as the p256
+# authority, and openssl ts -verify and certval ts verify (with TS_CHAIN, for a token without the
+# authority's certificate) both accept the response.
+TS_CHAIN=()
+certval_query_answered() {
+    local out
+    if ! out=$(ossl ts -reply -config "$(windows_path "$PKI/ts.cnf")" -queryfile "$WORK/ts.tsq" \
+            -inkey p256.key -signer tsa-p256.crt -out "$WORK/ts.tsr" 2>&1); then
+        CHECK_MSG="openssl ts -reply: $out"; return 1
+    fi
+    if ! out=$(ossl ts -verify -queryfile "$WORK/ts.tsq" -in "$WORK/ts.tsr" -CAfile ca.crt \
+            -untrusted tsa-p256.crt 2>&1) || ! contains "$out" 'Verification: OK'; then
+        CHECK_MSG="openssl ts -verify: $out"; return 1
+    fi
+    if ! out=$(certval ts verify --in "$WORK/ts.tsr" --query "$WORK/ts.tsq" --anchor "$PKI/ca.crt" \
+            ${TS_CHAIN[@]+"${TS_CHAIN[@]}"} 2>&1) || ! contains "$out" 'Verified'; then
+        CHECK_MSG="certval ts verify: $out"; return 1
+    fi
+}
+
+# ts_query_case CASE CERTVAL_ARGS...: certval ts query makes the request under each choice.
+ts_query_case() {
+    CASE=$1; shift
+    local b
+    logcase "$OP  $CASE"
+    for b in $BACKENDS; do
+        # Hashing a file needs no key, so there is none on a token to use.
+        [ "$b" != pkcs11 ] || { record "$b" n/a; continue; }
+        attempt "$b" ok certval_query_answered ts query --in "$MSG" --out "$WORK/ts.tsq" "$@"
+    done
+}
+
+TS_KEYS="$RSA_KEYS $EC_KEYS"
+if wanted ts; then
+    OP=ts
+    echo "== ts (openssl requests and answers, certval verifies, openssl agrees)"
+    ts_config > "$PKI/ts.cnf"
+    echo 01 > "$PKI/tsa.serial"
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' > "$PKI/tsa.ext"
+    for k in $TS_KEYS; do
+        ossl req -new -key "$k.key" -subj "/CN=tsa-$k" -out "tsa-$k.csr"
+        ossl x509 -req -in "tsa-$k.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile tsa.ext -out "tsa-$k.crt" 2>/dev/null
+    done
+    for k in $TS_KEYS; do
+        for d in sha256 sha384 sha512; do
+            TS_OSSL_ARGS=(-queryfile "$WORK/ts.tsq")
+            ts_case "$k $d, as the answer to the request" "$k" "-$d -cert" "" "--in @tsr --query @tsq"
+        done
+    done
+    TS_OSSL_ARGS=(-data "$MSG")
+    ts_case "p256, over the message" p256 "-sha256 -cert" "" "--in @tsr --data $MSG"
+    TS_OSSL_ARGS=(-digest @digest)
+    ts_case "p384 sha384, over the digest" p384 "-sha384 -cert" "" "--in @tsr --digest @digest"
+    TS_OSSL_ARGS=(-queryfile "$WORK/ts.tsq")
+    ts_case "p256, ESSCertID v1 (SHA-1)" p256 "-sha256 -cert" "-section ess_v1" "--in @tsr --query @tsq"
+    ts_case "rsa2048, a requested policy" rsa2048 "-sha256 -cert -tspolicy $TS_OTHER_POLICY" "" "--in @tsr --query @tsq"
+    ts_case "p256, no nonce" p256 "-sha256 -cert -no_nonce" "" "--in @tsr --query @tsq"
+    ts_case "p256, no certificate in the token (given with --chain)" p256 "-sha256" "" \
+        "--in @tsr --query @tsq --chain $PKI/tsa-p256.crt"
+    TS_OSSL_ARGS=(-data "$MSG")
+    ts_case "rsa2048, the token alone, over the message" rsa2048 "-sha256 -cert" "" "--in @tok --data $MSG"
+    for d in sha256 sha384 sha512; do
+        ts_query_case "certval asks, $d" --hash "$d"
+    done
+    ts_query_case "certval asks, a policy" --policy "$TS_OTHER_POLICY"
+    ts_query_case "certval asks, no nonce" --no-nonce
+    TS_CHAIN=(--chain "$PKI/tsa-p256.crt")
+    ts_query_case "certval asks, no certReq" --no-cert-req
+    TS_CHAIN=()
+fi
+
 # ---- the matrix
 
 {
@@ -926,6 +1097,7 @@ fi
     echo "choices: $BACKENDS"
     [ "$PQ_SIG" = 1 ] || echo "left out: ML-DSA (openssl $version is older than 3.5)"
     [ "$PQ_KEM" = 1 ] || echo "left out: ML-KEM (openssl $version is older than 3.6)"
+    ! wanted ts || [ -z "$DSA_KEYS" ] || echo "left out of ts: ML-DSA authorities (openssl ts cannot sign with ML-DSA)"
     echo
     awk -F '\t' -v backends="$BACKENDS" '
         BEGIN { nb = split(backends, b, " "); w = 52 }

@@ -149,6 +149,31 @@ update, and with `--nonce` whether the nonce was echoed. **The response's signat
 verified**, and the output says so: certval verifies OCSP responses as part of checking a path.
 `certval verify --check-revocation` is the command that does that.
 
+### `certval ts` requests and verifies timestamps
+
+```sh
+certval ts request --in file.bin --url http://timestamp.sectigo.com --anchor tsa-root.crt
+certval ts request --in file.bin --url http://tsa.example --store <id> --hash sha384 --out file.tsr
+certval ts query --in file.bin --hash sha384 --out file.tsq                # a request, not sent
+certval ts verify --in file.tsr --data file.bin --anchor tsa-root.crt       # over the file
+certval ts verify --in file.tsr --digest 5fe1e6... --anchor tsa-root.crt    # over a digest
+certval ts verify --in file.tsr --query file.tsq --anchor tsa-root.crt      # as a request's answer
+```
+
+Hashes the file with the `--crypto` choice's hash providers (`--hash`, SHA-256 by default), sends an
+RFC 3161 request with a random nonce, and verifies the response: the authority's signature and
+certificate, validated from the trust anchors named as `verify` validates a certificate, and that
+the response answers this request (its imprint, nonce and any `--policy` asked for). Prints the
+time, policy, serial number and authority. `--query-out` and `--out` write the request and the
+response (`.tsq` and `.tsr`); the response is written before it is verified.
+
+`ts query` writes the same request without sending it, for an authority reached some other way.
+
+`ts verify` checks a timestamp kept from earlier, a response or the token alone, the same way: over
+a file (`--data`), over a digest computed with the algorithm the token names (`--digest`), or as
+the answer to a saved request (`--query`, which needs a response), when the nonce and any policy
+the request named are checked too.
+
 ### `certval ca` issues certificates, signs CRLs and answers OCSP requests
 
 ```sh
@@ -300,13 +325,12 @@ FIPS build elsewhere, ship the library beside the binary and build with an rpath
 | Code | Meaning |
 |---|---|
 | 0 | success; for `verify`, at least one path is valid |
-| 1 | `verify` found no valid path |
+| 1 | `verify` found no valid path; `ts request` or `ts verify`: the timestamp did not verify |
 | 2 | an error: a file that cannot be read or decoded, a missing argument, a responder that cannot be reached |
 
 ## Not yet
 
-`pkcs12` and `ts` are not here yet. `pkcs12` waits on a PKCS #12 builder on crates.io; `ts` is not
-yet written. `req` under `--crypto pkcs11` waits on certval-pkcs11 offering keys that have no
+`pkcs12` is not here yet: it waits on a PKCS #12 builder on crates.io. `req` under `--crypto pkcs11` waits on certval-pkcs11 offering keys that have no
 certificate.
 
 ## Testing
@@ -344,8 +368,10 @@ SoftHSM.
 
 `scripts/openssl-interop.sh` runs a wider matrix against openssl than the tests do, and prints it:
 every RSA, EC, ML-KEM and ML-DSA parameter set, each key transport, KDF, key wrap and content
-algorithm, for `ca`, a CA of each signing key type and a delegated OCSP responder, and for `req`,
-a request and a self-signed certificate from each signing key, under every
+algorithm, for `ca`, a CA of each signing key type and a delegated OCSP responder, for `req`, a request and
+a self-signed certificate from each signing key, and for `ts`, openssl's timestamp authority with
+each RSA and EC key, whose responses `ts verify` must verify where `openssl ts -verify` does, and
+answering `ts query`'s requests, under every
 `--crypto` choice, PKCS #11 included when a module is named. Each cell says whether the choice did
 the case alone (`ok`), with software's help (`sw`), declined it (`no`), or failed. It is not part
 of `cargo test`; `-h` gives its options.
@@ -357,8 +383,10 @@ OPENSSL=$(command -v openssl) scripts/openssl-interop.sh -c target/debug/certval
 
 `scripts/openssl-tamper.sh` is the negative counterpart: openssl encrypts or signs, the script
 changes one octet of one field (an encryptedKey, a KDF or wrap OID, the originator key, the GCM tag,
-nonce or icvLen, the CBC padding, the signature, a signed attribute, the digestAlgorithm), and
-certval must refuse the message for the reason the case names, under every `--crypto` choice. Each
+nonce or icvLen, the CBC padding, the signature, a signed attribute, the digestAlgorithm; for `ts`,
+a timestamp response's status, signature, imprint, nonce, time, policy, serial number, ESSCertIDv2
+and eContentType), and certval must refuse the message for the reason the case names, under every
+`--crypto` choice. Each
 case runs unbroken first, as a control. Each cell says whether the choice refused it alone (`ok`),
 with software's help (`sw`), or declined (`no`), or whether certval accepted the broken message
 (`ACCEPTED`) or refused it for another reason (`REASON`). It is not part of `cargo test`; `-h`
