@@ -358,6 +358,7 @@ dependencies = [
  "certval-cng",
  "certval-openssl",
  "certval-pkcs11",
+ "certval-rustls",
  "certval-security-framework",
  "certval-tsp",
  "certval_stores_core",
@@ -376,12 +377,14 @@ dependencies = [
  "pkcs8",
  "rand_core 0.10.1",
  "reqwest",
+ "rustls",
  "sec1",
  "sha1",
  "sha2",
  "signature",
  "spki",
  "tokio",
+ "tokio-rustls",
  "x509-cert",
  "x509-ocsp",
  "x509-tsp",
@@ -478,6 +481,23 @@ dependencies = [
  "spki",
  "x509-cert",
  "zeroize",
+]
+
+[[package]]
+name = "certval-rustls"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/carl-wallace/certval-rustls?branch=main#2a0d05159e017db5f75d4c821a2d0d78c79c438a"
+dependencies = [
+ "certval",
+ "const-oid",
+ "der",
+ "log",
+ "pkcs1",
+ "rustls",
+ "sha2",
+ "spki",
+ "turducken-alternates",
+ "x509-cert",
 ]
 
 [[package]]
@@ -2488,9 +2508,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -3139,6 +3159,17 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "turducken-alternates"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/carl-wallace/certval-rustls?branch=main#2a0d05159e017db5f75d4c821a2d0d78c79c438a"
+dependencies = [
+ "const-oid",
+ "der",
+ "spki",
+ "x509-cert",
+]
 
 [[package]]
 name = "typemap-ors"

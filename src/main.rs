@@ -14,6 +14,7 @@ mod display;
 mod input;
 mod ocsp;
 mod req;
+mod tls;
 mod trust;
 mod ts;
 mod verify;
@@ -69,6 +70,8 @@ enum Command {
     /// Request a timestamp from a timestamp authority (RFC 3161)
     #[command(subcommand)]
     Ts(ts::Command),
+    /// Connect to a TLS server and report how its certificate was judged
+    Tls(tls::Args),
 }
 
 /// Restores the default action for SIGPIPE, which Rust programs otherwise ignore, so that output
@@ -127,6 +130,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Ca(command) => ca::run(&command),
         Command::Req(args) => req::run(&args),
         Command::Ts(command) => ts::run(&command).await,
+        Command::Tls(args) => tls::run(&args).await,
     };
     match outcome {
         Ok(true) => ExitCode::SUCCESS,

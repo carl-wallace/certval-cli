@@ -174,6 +174,37 @@ a file (`--data`), over a digest computed with the algorithm the token names (`-
 the answer to a saved request (`--query`, which needs a response), when the nonce and any policy
 the request named are checked too.
 
+### `certval tls` connects to a TLS server and reports on its certificate
+
+```sh
+certval tls example.com --store webpki_root_certs
+certval tls 127.0.0.1:4433 --servername example.com --anchor root.crt
+certval tls example.com:8443 --anchor root.crt --revocation required --crl ca.crl
+certval tls example.com --anchor pq-root.crt --alternates
+certval tls example.com --store webpki_root_certs --tls12
+```
+
+Makes a TLS 1.3 or 1.2 handshake (`--tls13` or `--tls12` offers only that one) and closes the
+connection. The server's certificate is judged
+inside the handshake by [certval-rustls](https://github.com/carl-wallace/certval-rustls) (a git
+dependency until it is published), as it would be in an application: nothing is fetched, and the
+path runs through the trust anchors and intermediates named as `verify` names them and the
+certificates the server sends. Prints what the server sent, accepted or not, then the protocol
+version, cipher suite and key exchange group, and the path the certificate was accepted through,
+with the DNS names and IP addresses the certificate is valid for, what settled each certificate's
+revocation status, when revocation is checked, and the policies the path is valid for.
+
+`--revocation` takes certval-rustls's levels, `required`, `required-for-end-entity`,
+`when-available` and `off`, with status from `--crl` and a stapled OCSP response. `--alternates`
+also tries the alternate certificates embedded in the server's certificate
+(draft-davidben-lamps-turducken-certs, experimental) when the certificate itself has no valid path,
+and says when one was accepted. `RUST_LOG=certval_rustls=debug` adds why a certificate or an
+alternate was rejected.
+
+AWS-LC performs the handshake's key exchange and record protection; the server's certificates and
+its handshake signature are verified by the `--crypto` choice. This is not an `s_client`: there is
+no session to type into, no STARTTLS and no client certificate.
+
 ### `certval ca` issues certificates, signs CRLs and answers OCSP requests
 
 ```sh
@@ -324,8 +355,8 @@ FIPS build elsewhere, ship the library beside the binary and build with an rpath
 
 | Code | Meaning |
 |---|---|
-| 0 | success; for `verify`, at least one path is valid |
-| 1 | `verify` found no valid path; `ts request` or `ts verify`: the timestamp did not verify |
+| 0 | success; for `verify`, at least one path is valid; for `tls`, the server's certificate was accepted |
+| 1 | `verify` found no valid path; `ts request` or `ts verify`: the timestamp did not verify; `tls`: the server's certificate was rejected |
 | 2 | an error: a file that cannot be read or decoded, a missing argument, a responder that cannot be reached |
 
 ## Not yet

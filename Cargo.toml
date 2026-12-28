@@ -39,6 +39,8 @@ certval = { version = "0.2.0-rc.6", features = ["remote", "rsa", "pqc", "eddsa"]
 certval-cms = { version = "0.1.0-rc.4", features = ["pqc"] }
 # From git until certval-tsp is published.
 certval-tsp = { git = "https://github.com/carl-wallace/certval-tsp", branch = "main", features = ["remote", "rsa", "pqc"] }
+# From git until certval-rustls is published. The turducken feature is experimental there.
+certval-rustls = { git = "https://github.com/carl-wallace/certval-rustls", branch = "main", features = ["rsa", "eddsa", "pqc", "turducken"] }
 certval-awslc = { version = "0.1.0-rc.2", default-features = false, features = ["cms"] }
 certval-pkcs11 = { version = "0.1.0-rc.1", features = ["cms"] }
 certval_stores_core = "0.1.0-rc.1"
@@ -56,11 +58,15 @@ pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
 pkcs8 = "0.11.0"
 rand_core = "0.10.1"
 reqwest = { version = "0.13.4", default-features = false }
+# `tls` makes the handshake with rustls, through tokio-rustls. AWS-LC is its provider. certval's
+# HTTP client already brings all three into the build.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 signature = "3.0.0"
 spki = "0.8.1"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 x509-cert = { version = "0.3.0", features = ["builder"] }
 x509-tsp = "0.2.0-rc.0"
 x509-ocsp = { version = "=0.3.0-rc.1", features = ["builder", "std"] }

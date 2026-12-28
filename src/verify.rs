@@ -168,7 +168,7 @@ pub async fn run(args: &Args) -> Result<bool> {
 }
 
 /// Prints a path from its anchor down to the target, one subject per line.
-fn print_path(path: &CertificationPath) {
+pub fn print_path(path: &CertificationPath) {
     if let Ok(name) = get_trust_anchor_name(path.trust_anchor.decoded()) {
         println!("    anchor        {}", display::name(name));
     }

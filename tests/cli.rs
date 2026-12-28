@@ -332,3 +332,17 @@ fn cms_verify_fetch_needs_trust_anchors() {
     assert_eq!(code, 2);
     assert!(err.contains("--fetch needs trust anchors"), "{err}");
 }
+
+#[test]
+fn tls_needs_trust_anchors() {
+    let (code, _, err) = certval(&["tls", "localhost:1"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("name trust anchors"), "{err}");
+}
+
+#[test]
+fn tls_rejects_a_port_that_is_not_a_number() {
+    let (code, _, err) = certval(&["tls", "localhost:https", "--store", "fpki"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("https is not a port"), "{err}");
+}
