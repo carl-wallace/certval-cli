@@ -13,6 +13,7 @@ mod crypto;
 mod display;
 mod input;
 mod ocsp;
+mod pkcs12;
 mod req;
 mod tls;
 mod trust;
@@ -67,6 +68,9 @@ enum Command {
     Ca(ca::Command),
     /// Make a certificate request, or a self-signed certificate, with a key that has no certificate
     Req(req::Args),
+    /// Put a key and its certificate in a PKCS #12 file, or describe one
+    #[command(subcommand)]
+    Pkcs12(pkcs12::Command),
     /// Request a timestamp from a timestamp authority (RFC 3161)
     #[command(subcommand)]
     Ts(ts::Command),
@@ -130,6 +134,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::ListCrypto => crypto::list(),
         Command::Ca(command) => ca::run(&command),
         Command::Req(args) => req::run(&args),
+        Command::Pkcs12(command) => pkcs12::run(&command),
         Command::Ts(command) => ts::run(&command).await,
         Command::Tls(command) => tls::run(&command).await,
     };

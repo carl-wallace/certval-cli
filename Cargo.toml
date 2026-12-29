@@ -33,6 +33,10 @@ awslc-fips = ["certval-awslc/fips"]
 # decryption, and ML-DSA-65 and ML-DSA-87 signing and verification. Needs Xcode's Swift toolchain
 # with the 26 SDK to build, and macOS 26 to run; elsewhere it does nothing.
 cryptokit = ["certval-security-framework/pqc"]
+# PKCS #12's own password-based schemes (3DES and RC2 with SHA-1) and the HMAC-SHA-1 MAC, for
+# `pkcs12 create` to write and `pkcs12 inspect` to open files made for or by readers that have no
+# PBES2. Off by default.
+legacy = ["certval-pkcs12/legacy"]
 
 [dependencies]
 certval = { version = "0.2.0-rc.6", features = ["remote", "rsa", "pqc", "eddsa"] }
@@ -41,8 +45,10 @@ certval-cms = { version = "0.1.0-rc.4", features = ["pqc"] }
 certval-tsp = { git = "https://github.com/carl-wallace/certval-tsp", branch = "main", features = ["remote", "rsa", "pqc"] }
 # From git until certval-rustls is published. The turducken feature is experimental there.
 certval-rustls = { git = "https://github.com/carl-wallace/certval-rustls", branch = "main", features = ["rsa", "eddsa", "pqc", "turducken"] }
-certval-awslc = { version = "0.1.0-rc.2", default-features = false, features = ["cms"] }
+certval-awslc = { version = "0.1.0-rc.3", default-features = false, features = ["cms"] }
 certval-pkcs11 = { version = "0.1.0-rc.1", features = ["cms"] }
+# From git until certval-pkcs12 is published.
+certval-pkcs12 = { git = "https://github.com/carl-wallace/certval-pkcs12.git", branch = "main" }
 certval_stores_core = "0.1.0-rc.1"
 certval_stores_fpki = "1.0.0-rc.1"
 certval_stores_webpki_root_certs = "1.0.0-rc.1"
@@ -54,10 +60,16 @@ cryptoki = "0.12.0"
 der = { version = "0.8.3", features = ["alloc", "ber", "oid", "pem"] }
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
+# `pkcs12 inspect` reads how a file is protected from these two crates' structures. certval-pkcs12
+# requires this pkcs12 exactly.
+pkcs12 = "=0.2.0-rc.0"
+pkcs5 = { version = "0.8.1", features = ["pbes2"] }
 # `req` reads a key's algorithm to choose the implementation that holds it.
 pkcs8 = "0.11.0"
 rand_core = "0.10.1"
 reqwest = { version = "0.13.4", default-features = false }
+# `pkcs12` prompts for a password without echoing it.
+rpassword = "7.4"
 # `tls` makes the handshake with rustls, through tokio-rustls. AWS-LC is its provider. certval's
 # HTTP client already brings all three into the build.
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
@@ -70,6 +82,7 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 x509-cert = { version = "0.3.0", features = ["builder"] }
 x509-tsp = "0.2.0-rc.0"
 x509-ocsp = { version = "=0.3.0-rc.1", features = ["builder", "std"] }
+zeroize = "1.8"
 env_logger = "0.11"
 log4rs = "1.4"
 

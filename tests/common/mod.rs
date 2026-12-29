@@ -58,7 +58,7 @@ pub fn cryptos() -> Vec<Choice> {
     cryptos.push(Choice {
         name: "aws-lc",
         // aws-lc-rs signs ECDSA only with the hash that matches the curve.
-        declines: &[Case::MlDsaSigning, Case::P256Sha512],
+        declines: &[Case::P256Sha512],
     });
     if cfg!(all(target_os = "macos", feature = "cryptokit")) {
         cryptos.push(Choice {

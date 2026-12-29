@@ -4,6 +4,11 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 
 ## [Unreleased]
 
+- `pkcs12 create` puts a certificate, its PKCS #8 key and any CA certificates in a PKCS #12 file,
+  and `pkcs12 inspect` reports how a file is protected and what it holds, through certval-pkcs12
+  (a git dependency until it is published). The password is `--password`, the
+  `CERTVAL_PKCS12_PASSWORD` environment variable or a prompt. The `legacy` feature adds PKCS #12's
+  own triple-DES and RC2 schemes and the HMAC-SHA-1 MAC.
 - `tls server` listens for a TLS client, asks it for a certificate and reports how certval-rustls's
   client verifier judged it. `--cert` and `--key` name the server's own certificate and PKCS #8 key.
   It serves until interrupted, or for as many connections as `--connections` says.

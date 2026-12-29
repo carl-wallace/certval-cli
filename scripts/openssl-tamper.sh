@@ -18,6 +18,15 @@
 #            status, the token's signature, the TSTInfo's imprint, nonce, genTime, policy and
 #            serial number, the ESSCertIDv2 attribute, the eContentType, and an authority whose
 #            certificate does not lead to the test CA
+#   pkcs12   openssl writes a PKCS #12 file, one field of it is changed, certval pkcs12 inspect
+#            opens it: the MAC, its salt and its iteration count, and a field the MAC covers; and,
+#            in a file written without a MAC so that the change reaches the decryption, the
+#            ciphertext, salt, IV and iteration count of the encrypted safe and of the shrouded
+#            key. Without a MAC nothing authenticates the file: those cases show that a
+#            decryption that fails, or leaves something other than a PKCS #8 key, is reported,
+#            not that every change is caught. pkcs12 takes no --crypto, since certval-pkcs12
+#            performs its own password-based encryption and MAC: its cells are software's, every
+#            other choice's are n/a, and it is left out when software is not among the choices
 #
 # A test CA and keys are made with openssl in WORKDIR, as scripts/openssl-interop.sh makes them.
 # ML-DSA needs openssl 3.5, and ML-KEM in CMS 3.6; with an older openssl those cases are left
@@ -53,7 +62,7 @@
 #
 # Usage:
 #   scripts/openssl-tamper.sh [-c CERTVAL] [-s OPENSSL] [-w WORKDIR] [--crypto LIST]
-#                             [--ops decrypt,verify,ts]
+#                             [--ops decrypt,verify,ts,pkcs12]
 #                             [--pkcs11-module FILE] [--pkcs11-token LABEL] [--pkcs11-pin PIN]
 #                             [--log FILE] [--archive] [--fips-lib-dir DIR]
 #
@@ -65,7 +74,7 @@
 #   --crypto LIST     the --crypto choices to run; defaults to every one the binary offers, without
 #                     pkcs11 when no module is named
 #   --ops LIST        run only these operations; ts is left out of the default when the certval
-#                     binary has no `ts` command
+#                     binary has no `ts` command, and pkcs12 when it has no `pkcs12` command
 #   --pkcs11-module, --pkcs11-token, --pkcs11-pin
 #                     the module, token label and user PIN for pkcs11; default to
 #                     $CERTVAL_PKCS11_MODULE, $CERTVAL_PKCS11_TOKEN_LABEL and
@@ -131,7 +140,7 @@ while [ $# -gt 0 ]; do
 done
 
 for op in $(printf '%s\n' "$OPS" | tr ',' ' '); do
-    case $op in decrypt|verify|ts) ;; *) echo "unknown operation: $op" >&2; usage ;; esac
+    case $op in decrypt|verify|ts|pkcs12) ;; *) echo "unknown operation: $op" >&2; usage ;; esac
 done
 
 command -v "$CERTVAL" >/dev/null || { echo "certval not found: $CERTVAL" >&2; exit 2; }
@@ -220,12 +229,18 @@ BACKENDS=$(printf '%s\n' "$CRYPTOS" | tr ',' ' ')
 
 HAS_TS=0
 certval ts verify -h >/dev/null 2>&1 && HAS_TS=1
+HAS_P12=0
+certval pkcs12 inspect -h >/dev/null 2>&1 && HAS_P12=1
 if [ -z "$OPS" ]; then
     OPS=decrypt,verify
     if [ "$HAS_TS" = 1 ]; then OPS=$OPS,ts; else echo "certval has no ts command: ts left out"; fi
+    if [ "$HAS_P12" = 1 ]; then OPS=$OPS,pkcs12; else echo "certval has no pkcs12 command: pkcs12 left out"; fi
 fi
 case ",$OPS," in
     *,ts,*) [ "$HAS_TS" = 1 ] || { echo "$CERTVAL has no ts command" >&2; exit 2; } ;;
+esac
+case ",$OPS," in
+    *,pkcs12,*) [ "$HAS_P12" = 1 ] || { echo "$CERTVAL has no pkcs12 command" >&2; exit 2; } ;;
 esac
 
 wanted() { case ",$OPS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
@@ -407,8 +422,8 @@ esac
 
 # ---- finding and changing a field
 
-# locate FILE WHICH PATTERN [AFTER]: finds, in openssl asn1parse's listing of FILE, the first or
-# last (WHICH) line holding PATTERN, after the first line holding AFTER when one is given. Sets AT
+# locate FILE WHICH PATTERN [AFTER]: finds, in openssl asn1parse's listing of FILE, the first,
+# second or last (WHICH) line holding PATTERN, after the first line holding AFTER when one is given. Sets AT
 # to the offset of its contents and LEN to their length; returns 1 when there is no such line.
 locate() {
     local file=$1 which=$2 pattern=$3 after=${4:-} found
@@ -419,7 +434,8 @@ locate() {
             match($0, /hl= *[0-9]+/); h = substr($0, RSTART + 3, RLENGTH - 3) + 0
             match($0, / l= *[0-9]+/); l = substr($0, RSTART + 3, RLENGTH - 3) + 0
             r = (o + h) " " l
-            if (w == "first") { print r; exit }
+            n++
+            if (w == "first" || (w == "second" && n == 2)) { print r; exit }
         }
         END { if (w == "last" && r != "") print r }')
     [ -n "$found" ] || return 1
@@ -924,6 +940,131 @@ if wanted ts; then
     ts_case "p256 authority from another CA" p256:tsa-p256-from-other "PathValidationError|path" none
 fi
 
+# ---- pkcs12: openssl writes a PKCS #12 file, the file is broken, certval inspects it
+
+P12_PASSWORD='certval openssl-tamper'
+P12_MAC_FAILED='MAC verification failed'
+# A wrong key or a changed last block leaves bad padding, except 1 time in 256, when what was
+# decrypted then fails to decode: as the safe's contents, or as the PKCS #8 key.
+P12_SAFE_FAILED='PKCS#5 decryption failed|ASN.1 error'
+P12_KEY_FAILED='PKCS#5 decryption failed|not a PKCS #8 private key'
+
+# p12_cell OUTCOME: the case's cell, which is software's; every other choice's is n/a.
+p12_cell() {
+    local b
+    for b in $BACKENDS; do
+        if [ "$b" = software ]; then record "$b" "$1"; else record "$b" n/a; fi
+    done
+}
+
+# nested_mutate FILE HOPS WHICH PATTERN AFTER POSITION: as mutate with MODE flip, for a field of
+# the DER that FILE carries inside OCTET STRINGs. HOPS names the OCTET STRINGs to go through,
+# outermost first, each as the first or last in the listing of the one before: "first" for the
+# authenticated safe, "first last" for the safe contents its last ContentInfo holds. Without
+# HOPS the field is FILE's own. The octet is changed in FILE itself.
+nested_mutate() {
+    local file=$1 hops=$2 which=$3 pattern=$4 after=$5 position=$6
+    local base=0 current=$1 hop depth=0 at old value
+    for hop in $hops; do
+        locate "$current" "$hop" "OCTET STRING" || return 1
+        depth=$((depth + 1))
+        dd if="$current" of="$WORK/nested$depth.der" bs=1 skip="$AT" count="$LEN" 2>/dev/null
+        base=$((base + AT))
+        current=$WORK/nested$depth.der
+    done
+    locate "$current" "$which" "$pattern" "$after" || return 1
+    at=$((base + (position)))
+    old=$(octet "$file" "$at")
+    value=$(printf '%02x' $((0x$old ^ 1)))
+    poke "$file" "$at" "$value"
+    CHANGE="octet $at ($which \"$pattern\"${after:+ after \"$after\"}${hops:+, inside the $hops OCTET STRING}): $old -> $value"
+    lognote "$CHANGE"
+}
+
+# p12_case CASE EXPECT HOPS WHICH PATTERN AFTER POSITION OPENSSL_ARGS...: openssl exports p256's
+# key and certificate with OPENSSL_ARGS; the field (see nested_mutate) is changed in a copy, which
+# certval pkcs12 inspect must refuse with a message matching EXPECT.
+p12_case() {
+    CASE=$1; local expect=$2 hops=$3 which=$4 pattern=$5 after=$6 position=$7
+    shift 7
+    logcase "$OP  $CASE"
+    local err outcome control=$WORK/control.der broken=$WORK/broken.der
+    if ! err=$(ossl pkcs12 -export -in p256.crt -inkey p256.key -out "$control" \
+            -passout "pass:$P12_PASSWORD" "$@" 2>&1); then
+        p12_cell OSSL; note "-" OSSL "openssl pkcs12 -export $*: $err"; return
+    fi
+    if ! cv pkcs12 inspect "$control" --password "$P12_PASSWORD" \
+            || ! grep -q 'Subject:     CN=p256' "$CV_OUT"; then
+        p12_cell CTRL; note software CTRL "control: $LAST_CMD"$'\n'"$(cv_said)"; return
+    fi
+    cp "$control" "$broken"
+    if ! nested_mutate "$broken" "$hops" "$which" "$pattern" "$after" "$position"; then
+        p12_cell NOFIELD
+        note "-" NOFIELD "not found: $which \"$pattern\"${after:+ after \"$after\"}${hops:+ inside the $hops OCTET STRING}"
+        return
+    fi
+    archive "$CHANGE" "$control" "$broken"
+    if cv pkcs12 inspect "$broken" --password "$P12_PASSWORD"; then
+        outcome=ACCEPTED; note software "$outcome" "$LAST_CMD"$'\n'"$CHANGE"$'\n'"$(cat "$CV_OUT")"
+        p12_cell "$outcome"; return
+    fi
+    err=$(cv_said)
+    printf '%s\t%s\t%s\t%s\t%s\n' "$OP" "$CASE" software only "$err" >> "$REASONS"
+    if contains "$err" 'not a PKCS #12 file'; then
+        outcome=DECODE; note software "$outcome" "$LAST_CMD"$'\n'"$CHANGE"$'\n'"$err"
+    elif ! printf '%s\n' "$err" | grep -Eq -- "$expect"; then
+        outcome=REASON; note software "$outcome" "$LAST_CMD"$'\n'"$CHANGE"$'\n'"expected: $expect"$'\n'"got: $err"
+    else
+        outcome=ok
+    fi
+    p12_cell "$outcome"
+}
+
+P12_LEFT_OUT=
+if wanted pkcs12; then
+    case " $BACKENDS " in
+        *" software "*) ;;
+        *) P12_LEFT_OUT="left out: pkcs12 (it takes no --crypto and runs as software, which is not among the choices)" ;;
+    esac
+fi
+if wanted pkcs12 && [ -z "$P12_LEFT_OUT" ]; then
+    OP=pkcs12
+    echo "== pkcs12 (openssl writes a PKCS #12 file, the file is broken, certval inspects it)"
+    # Under a MAC, every change is refused by the MAC. The MAC's value is the first OCTET STRING
+    # after its digest algorithm, its salt the file's last OCTET STRING and its iteration count
+    # the file's last INTEGER; the PBKDF2 salt of the encrypted safe is a field the MAC covers.
+    p12_case "MAC value" "$P12_MAC_FAILED" "" first 'OCTET STRING' ':sha256' 'AT + LEN - 1' \
+        -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256
+    p12_case "MAC salt" "$P12_MAC_FAILED" "" last 'OCTET STRING' '' 'AT' \
+        -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256
+    p12_case "MAC iteration count" "$P12_MAC_FAILED" "" last 'INTEGER' '' 'AT + LEN - 1' \
+        -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256
+    p12_case "content under the MAC" "$P12_MAC_FAILED" first first 'OCTET STRING' ':PBKDF2' 'AT' \
+        -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256
+    # Without a MAC the change reaches the decryption. The encrypted safe is the authenticated
+    # safe's first ContentInfo: its ciphertext is the [0] after the cipher, and its PBKDF2 salt
+    # and iteration count and the cipher's IV precede it. The IV's first octet decides the first
+    # octet of what is decrypted, the SEQUENCE tag of the safe's contents.
+    p12_case "no MAC: encrypted safe ciphertext" "$P12_SAFE_FAILED" first \
+        first 'cont [ 0 ]' ':aes-256-cbc' 'AT + LEN - 1' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: encrypted safe salt" "$P12_SAFE_FAILED" first \
+        first 'OCTET STRING' ':PBKDF2' 'AT' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: encrypted safe IV" "$P12_SAFE_FAILED" first \
+        first 'OCTET STRING' ':aes-256-cbc' 'AT' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: encrypted safe iteration count" "$P12_SAFE_FAILED" first \
+        first 'INTEGER' ':PBKDF2' 'AT + LEN - 1' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    # The shrouded key is in the safe contents that the authenticated safe's last ContentInfo
+    # holds in an OCTET STRING: after the cipher come its IV and then the ciphertext.
+    p12_case "no MAC: shrouded key ciphertext" "$P12_KEY_FAILED" "first last" \
+        second 'OCTET STRING' ':aes-256-cbc' 'AT + LEN - 1' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: shrouded key salt" "$P12_KEY_FAILED" "first last" \
+        first 'OCTET STRING' ':PBKDF2' 'AT' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: shrouded key IV" "$P12_KEY_FAILED" "first last" \
+        first 'OCTET STRING' ':aes-256-cbc' 'AT' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+    p12_case "no MAC: shrouded key iteration count" "$P12_KEY_FAILED" "first last" \
+        first 'INTEGER' ':PBKDF2' 'AT + LEN - 1' -nomac -certpbe AES-256-CBC -keypbe AES-256-CBC
+fi
+
 # ---- the matrix
 
 {
@@ -934,6 +1075,7 @@ fi
     echo "choices: $BACKENDS"
     [ "$PQ_SIG" = 1 ] || echo "left out: ML-DSA (openssl $version is older than 3.5)"
     [ "$PQ_KEM" = 1 ] || echo "left out: ML-KEM (openssl $version is older than 3.6)"
+    [ -z "$P12_LEFT_OUT" ] || echo "$P12_LEFT_OUT"
     echo
     awk -F '\t' -v backends="$BACKENDS" '
         BEGIN { nb = split(backends, b, " "); w = 52 }
