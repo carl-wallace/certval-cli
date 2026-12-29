@@ -43,7 +43,11 @@
 #            reject, a certificate under another CA and no certificate at all. The --crypto choice
 #            verifies the client's certificates and its handshake signature; the server's own key
 #            is a file that AWS-LC signs with under every choice, so pkcs11 needs no key on the
-#            token
+#            token. And the other way round: certval tls client connects to openssl s_server,
+#            which requires a certificate, and the --crypto choice signs the handshake with each
+#            of the same keys, on the token for pkcs11; openssl must verify the certificate and
+#            the signature, refuse a certificate under another CA, which certval must report, and
+#            certval must say so when openssl asks for none
 #   pkcs12   certval pkcs12 create writes a PKCS #12 file and openssl pkcs12 reads it, giving back
 #            the certificate and the key that went in: each RSA, EC and ML-DSA key, each --kdf,
 #            --enc and --mac, CA certificates and a friendly name, and a wrong password openssl
@@ -426,6 +430,13 @@ put_private_key() {
     esac
     p11tool --write-object "$PKI/$k.p8" --type privkey --id "$id" --label "$label" "$@"
 }
+S_SERVER_PID=""
+stop_s_server() {
+    [ -n "$S_SERVER_PID" ] || return 0
+    kill "$S_SERVER_PID" 2>/dev/null || true
+    wait "$S_SERVER_PID" 2>/dev/null || true
+    S_SERVER_PID=""
+}
 cleanup_token() {
     local id
     logcase "removing the keys from the token"
@@ -434,13 +445,17 @@ cleanup_token() {
         p11tool --delete-object --type cert --id "$id" >/dev/null 2>&1 || true
     done
 }
+cleanup() {
+    stop_s_server
+    [ -z "$TOKEN_IDS" ] || cleanup_token
+}
+trap cleanup EXIT
 case " $BACKENDS " in
     *" pkcs11 "*)
         [ -n "$PKCS11_PIN" ] || { echo "pkcs11 needs --pkcs11-pin (or CERTVAL_PKCS11_USER_PIN)" >&2; exit 2; }
         P11_ARGS=(--pkcs11-module "$PKCS11_MODULE" --pkcs11-pin "$PKCS11_PIN")
         [ -z "$PKCS11_TOKEN" ] || P11_ARGS+=(--pkcs11-token "$PKCS11_TOKEN")
         if command -v pkcs11-tool >/dev/null; then
-            trap cleanup_token EXIT
             logcase "keys on the token"
             run_id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
             n=0
@@ -1187,6 +1202,97 @@ tls_case() {
     done
 }
 
+# And the other way round: certval tls client presents a certificate to openssl s_server.
+
+S_SERVER_OUT=$WORK/s_server.out
+S_SERVER_PORT=""
+TLS_CLIENT_ARGS=()
+
+# start_s_server ARGS...: openssl s_server on a loopback port it picks, with ARGS, until
+# stop_s_server. -www keeps it from reading stdin, and -state has it say when it has verified the
+# client's handshake signature. Its output is appended to, so that it can be emptied between
+# connections. Returns 1 when it does not start.
+start_s_server() {
+    local i
+    : > "$S_SERVER_OUT"
+    logcmd "$OPENSSL" s_server -accept 127.0.0.1:0 -cert tls-server.crt -key tls-server.key \
+        -CAfile ca.crt -www -state "$@"
+    (cd "$PKI" && exec "$OPENSSL" s_server -accept 127.0.0.1:0 -cert tls-server.crt \
+        -key tls-server.key -CAfile ca.crt -www -state "$@") </dev/null >> "$S_SERVER_OUT" 2>&1 &
+    S_SERVER_PID=$!
+    for i in $(seq 1 50); do
+        S_SERVER_PORT=$(sed -n 's/^ACCEPT 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$S_SERVER_OUT")
+        [ -z "$S_SERVER_PORT" ] || return 0
+        sleep 0.1
+    done
+    stop_s_server
+    return 1
+}
+
+openssl_verifies_handshake() {
+    if ! grep -q '^client certificate: sent ' "$CV_OUT"; then
+        CHECK_MSG="certval sent no certificate: $(cat "$CV_OUT")"; return 1
+    fi
+    if ! grep -q 'read certificate verify' "$S_SERVER_OUT"; then
+        CHECK_MSG="openssl did not verify the handshake signature: $(cat "$S_SERVER_OUT")"; return 1
+    fi
+}
+certval_was_not_asked() {
+    if ! grep -q '^client certificate: the server did not ask for one' "$CV_OUT"; then
+        CHECK_MSG="certval: $(cat "$CV_OUT")"; return 1
+    fi
+}
+
+# tls_client_case CASE KEY CHECK S_SERVER_ARGS...: certval tls client connects to s_server, run
+# with S_SERVER_ARGS, with KEY's certificate and key under each choice; CHECK is as for attempt.
+tls_client_case() {
+    CASE=$1; local key=$2 check=$3 b
+    shift 3
+    logcase "$OP  $CASE"
+    if ! start_s_server "$@"; then
+        openssl_cannot "openssl s_server $*: $(cat "$S_SERVER_OUT")"; return
+    fi
+    for b in $BACKENDS; do
+        if ! key_args sign "$key" "$b"; then record "$b" n/a; continue; fi
+        : > "$S_SERVER_OUT"
+        attempt "$b" ok "$check" tls client "127.0.0.1:$S_SERVER_PORT" --servername tls.example \
+            --anchor "$PKI/ca.crt" ${TLS_CLIENT_ARGS[@]+"${TLS_CLIENT_ARGS[@]}"} "${KEY_ARGS[@]}"
+    done
+    stop_s_server
+}
+
+# tls_refused_once BACKEND [--only]: whether certval tls client, presenting the certificate under
+# another CA, reports with status 1 that openssl refused it.
+tls_refused_once() {
+    local b=$1 status=0
+    shift
+    : > "$S_SERVER_OUT"
+    cv tls client "127.0.0.1:$S_SERVER_PORT" --servername tls.example --anchor "$PKI/ca.crt" \
+        --tls13 --cert "$PKI/stranger.crt" --key "$PKI/stranger.key" --crypto "$b" "$@" || status=$?
+    [ "$status" = 1 ] && grep -q '^client certificate: refused by the server: .*UnknownCA' "$CV_OUT"
+}
+
+tls_refused_case() {
+    CASE=$1; local b only_said
+    logcase "$OP  $CASE"
+    if ! start_s_server -Verify 5 -verify_return_error; then
+        openssl_cannot "openssl s_server -Verify: $(cat "$S_SERVER_OUT")"; return
+    fi
+    for b in $BACKENDS; do
+        # The certificate under another CA is a file, which is not put on a token.
+        if [ "$b" = pkcs11 ]; then record "$b" n/a; continue; fi
+        if tls_refused_once "$b" --only; then record "$b" ok; continue; fi
+        only_said="$(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"
+        if [ "$b" != software ] && tls_refused_once "$b"; then
+            note "$b" sw "with --only: $only_said"
+            record "$b" sw; continue
+        fi
+        note "$b" FAIL "$LAST_CMD"$'\n'"expected: refused by the server"$'\n'"with --only: $only_said"$'\n'"without: $(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"$'\n'"s_server: $(cat "$S_SERVER_OUT")"
+        record "$b" FAIL
+    done
+    stop_s_server
+}
+
 if wanted tls; then
     OP=tls
     echo "== tls (certval tls server judges the certificate openssl s_client presents)"
@@ -1203,6 +1309,30 @@ if wanted tls; then
     TLS_SERVER_ARGS=()
     tls_case "a certificate under another CA is rejected" stranger "rejected: UnknownIssuer"
     tls_case "no client certificate is rejected" "" "rejected: the client sent no certificate"
+
+    if contains "$(certval tls client -h 2>&1)" '--ca-cert'; then
+        echo "== tls (certval tls client presents a certificate, openssl s_server verifies)"
+        printf 'basicConstraints=CA:FALSE\nsubjectAltName=DNS:tls.example\n' > "$PKI/tls-server.ext"
+        ossl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out tls-server.key 2>/dev/null
+        ossl req -new -key tls-server.key -subj "/CN=tls.example" -out tls-server.csr
+        ossl x509 -req -in tls-server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile tls-server.ext -out tls-server.crt 2>/dev/null
+        TLS_CLIENT_ARGS=(--tls13)
+        for k in $RSA_KEYS $EC_KEYS $DSA_KEYS; do
+            tls_client_case "certval presents $k, TLS 1.3" "$k" openssl_verifies_handshake \
+                -Verify 5 -verify_return_error
+        done
+        TLS_CLIENT_ARGS=(--tls12)
+        for k in rsa2048 p256; do
+            tls_client_case "certval presents $k, TLS 1.2" "$k" openssl_verifies_handshake \
+                -Verify 5 -verify_return_error
+        done
+        TLS_CLIENT_ARGS=()
+        tls_refused_case "certval's certificate under another CA is refused"
+        tls_client_case "certval is not asked for a certificate" p256 certval_was_not_asked
+    else
+        echo "certval's tls client presents no certificate: tls runs with tls server only"
+    fi
 fi
 
 # ---- pkcs12: certval pkcs12 create writes and openssl reads; openssl writes and certval inspects

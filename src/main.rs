@@ -16,6 +16,7 @@ mod ocsp;
 mod pkcs12;
 mod req;
 mod tls;
+mod tls_identity;
 mod trust;
 mod ts;
 mod verify;

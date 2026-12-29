@@ -466,3 +466,56 @@ fn tls_server_presents_a_certificate_that_carries_an_alternate() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("rejected: UnknownIssuer"), "{out}");
 }
+
+/// Runs `certval tls client` against a new server, presenting the server's own certificate and
+/// key as the client's, with `extra` arguments. Returns its exit code and output.
+fn tls_client_with_a_certificate(extra: &[&str]) -> (i32, String) {
+    let (_server, address) = turducken_server();
+    let (anchor, cert, key) = (
+        turducken("root.der"),
+        turducken("cert.der"),
+        turducken("key.p8"),
+    );
+    let intermediate = turducken("classical-intermediate.der");
+    let mut args = vec!["tls", "client", &address, "--anchor", &anchor];
+    args.extend(["--servername", "turducken.example"]);
+    args.extend(["--cert", &cert, "--key", &key, "--ca-cert", &intermediate]);
+    args.extend(extra);
+    let (code, out, err) = certval(&args);
+    (code, out + &err)
+}
+
+#[test]
+fn tls_client_presents_a_certificate_when_asked() {
+    for version in ["--tls13", "--tls12"] {
+        let (code, out) = tls_client_with_a_certificate(&[version]);
+        assert_eq!(code, 0, "{version}: {out}");
+        assert!(
+            out.contains("client certificate: sent CN=turducken.example"),
+            "{version}: {out}"
+        );
+        assert!(
+            out.contains("the handshake signed with"),
+            "{version}: {out}"
+        );
+    }
+}
+
+#[test]
+fn tls_client_takes_ca_certificates_only_with_a_certificate() {
+    let ca_cert = turducken("classical-intermediate.der");
+    let (code, _, err) = certval(&[
+        "tls",
+        "client",
+        "localhost:1",
+        "--store",
+        "fpki",
+        "--ca-cert",
+        &ca_cert,
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--ca-cert goes with a client certificate"),
+        "{err}"
+    );
+}

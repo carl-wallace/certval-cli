@@ -18,7 +18,10 @@ use std::{
 };
 
 use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        ResolvesClientCert,
+    },
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
@@ -27,7 +30,7 @@ use rustls::{
     SignatureScheme, SupportedProtocolVersion, DEFAULT_VERSIONS,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{error::Elapsed, timeout},
 };
@@ -48,9 +51,11 @@ use certval_rustls::{
 };
 
 use crate::{
+    cms::{signer_credential, SignerChoice},
     crypto::CryptoArgs,
     display,
     input::{read_certs, read_der},
+    tls_identity::{client_identity, ClientAuthState},
     trust,
     verify::print_path,
     Result,
@@ -58,6 +63,9 @@ use crate::{
 
 /// How long to wait for the connection, and then for the handshake.
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long `tls client` waits, after presenting a certificate, for the server to refuse it.
+const SERVER_REACTION: Duration = Duration::from_secs(2);
 
 /// The versions `--tls12` offers.
 static ONLY_TLS12: [&SupportedProtocolVersion; 1] = [&TLS12];
@@ -139,6 +147,7 @@ pub struct CommonArgs {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("identity").multiple(false)))]
 pub struct ClientArgs {
     /// Server to connect to, as host or host:port; the port is 443 when none is given
     pub server: String,
@@ -153,6 +162,31 @@ pub struct ClientArgs {
     /// draft-davidben-lamps-turducken-certs and will change with it
     #[arg(long)]
     pub alternates: bool,
+
+    /// The certificate to present when the server asks for one, DER or PEM. Without --key, it
+    /// chooses the key the --crypto implementation holds for it
+    #[arg(long, value_name = "FILE", group = "identity")]
+    pub cert: Option<String>,
+
+    /// The private key for --cert, PKCS #8, DER or PEM, which the --crypto implementation signs
+    /// the handshake with. When absent, the key is one that implementation holds, chosen by
+    /// --cert, --email or --skid
+    #[arg(long, value_name = "FILE", requires = "cert")]
+    pub key: Option<String>,
+
+    /// Present the certificate, and sign with the key, that the --crypto implementation holds for
+    /// a certificate containing this email address and permitting signing
+    #[arg(long, value_name = "ADDRESS", group = "identity")]
+    pub email: Option<String>,
+
+    /// Present the certificate, and sign with the key, that the --crypto implementation holds for
+    /// the certificate with this subject key identifier, as hex, which `certval cred list` shows
+    #[arg(long, value_name = "HEX", group = "identity")]
+    pub skid: Option<String>,
+
+    /// CA certificate to send after the client's own, DER, or PEM holding one or more; repeatable
+    #[arg(long, value_name = "FILE")]
+    pub ca_cert: Vec<String>,
 
     #[command(flatten)]
     pub common: CommonArgs,
@@ -376,6 +410,56 @@ impl CommonArgs {
     }
 }
 
+/// A client's identity: the resolver that presents it, what the handshake did with it, and the
+/// subject of its certificate.
+type Identity = (
+    Arc<dyn ResolvesClientCert>,
+    Arc<Mutex<ClientAuthState>>,
+    String,
+);
+
+impl ClientArgs {
+    /// The identity to present when the server asks for a certificate, when one is named: a
+    /// credential of the --crypto implementation, from a key file or one it holds, as `cms sign`
+    /// chooses its signer.
+    fn identity(&self) -> Result<Option<Identity>> {
+        if self.cert.is_none() && self.email.is_none() && self.skid.is_none() {
+            if !self.ca_cert.is_empty() {
+                return Err(
+                    "--ca-cert goes with a client certificate, named with --cert, --email or --skid"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        }
+        let crypto = &self.common.crypto;
+        let mut env = crypto.cms_environment(crypto.pki_environment()?);
+        let credential = signer_credential(
+            &SignerChoice {
+                cert: self.cert.as_deref(),
+                key: self.key.as_deref(),
+                email: self.email.as_deref(),
+                skid: self.skid.as_deref(),
+                crypto,
+            },
+            &mut env,
+        )?;
+        let subject = display::name(credential.certificate().tbs_certificate().subject());
+        let mut ca_certificates = vec![];
+        for file in &self.ca_cert {
+            ca_certificates.extend(read_certs(file)?);
+        }
+        let client_auth: Arc<Mutex<ClientAuthState>> = Arc::default();
+        let resolver = client_identity(
+            credential,
+            Arc::new(env),
+            ca_certificates,
+            client_auth.clone(),
+        )?;
+        Ok(Some((resolver, client_auth, subject)))
+    }
+}
+
 /// The host and port named by `server`, the port 443 when it names none. An IPv6 address with a
 /// port is written in brackets.
 fn host_and_port(server: &str) -> Result<(String, u16)> {
@@ -587,11 +671,15 @@ async fn client(args: &ClientArgs) -> Result<bool> {
 
     // AWS-LC performs the handshake's key exchange and record protection. The server's
     // certificates and its handshake signature are verified by the --crypto implementation.
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+    let builder = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(args.common.versions())?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(server_verifier_plus))
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(Arc::new(server_verifier_plus));
+    let identity = args.identity()?;
+    let config = match &identity {
+        Some((resolver, _, _)) => builder.with_client_cert_resolver(resolver.clone()),
+        None => builder.with_no_client_auth(),
+    };
     let connector = TlsConnector::from(Arc::new(config));
 
     println!("connecting to {host}:{port} as {name}");
@@ -643,6 +731,34 @@ async fn client(args: &ClientArgs) -> Result<bool> {
         print_path(path);
         print_names(path);
         print_results(path, results, checks_revocation);
+    }
+
+    if let Some((_, client_auth, subject)) = &identity {
+        // Copied out, so that the lock is not held while the server's reaction is awaited.
+        let (cert_requested, signed_with) = client_auth
+            .lock()
+            .map(|state| (state.cert_requested, state.signed_with))
+            .unwrap_or_default();
+        match (cert_requested, signed_with) {
+            (false, _) => println!("client certificate: the server did not ask for one"),
+            (true, Some(scheme)) => {
+                println!(
+                    "client certificate: sent {subject}, the handshake signed with {scheme:?}"
+                );
+                // Under TLS 1.3 the server judges the client's certificate after the client's
+                // handshake is complete, and a refusal arrives as an alert. A server that says
+                // nothing in this time has not refused it.
+                let mut octet = [0u8; 1];
+                if let Ok(Err(e)) = timeout(SERVER_REACTION, stream.read(&mut octet)).await {
+                    println!("client certificate: refused by the server: {e}");
+                    return Ok(false);
+                }
+            }
+            (true, None) => println!(
+                "client certificate: not sent, the server offering no signature scheme the key \
+                 for {subject} signs with"
+            ),
+        }
     }
 
     // The verdict is in; a server that has already gone away is not an error.

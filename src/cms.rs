@@ -8,6 +8,8 @@
 //! or a token's, chosen by the message's recipient identifiers to decrypt and by `--cert`,
 //! `--email` or `--skid` to sign.
 
+use std::sync::Arc;
+
 use certval_cms::{
     rsa_pss, AuthEnvelopedDataBuilder, CmsEnvironment, ContentEncryptionAlgorithm, DigestAlgorithm,
     EnvelopedDataBuilder, IncludeCertificates, KdfAlgorithm, KemRecipient, KeyAgreeRecipient,
@@ -428,25 +430,24 @@ pub struct SignArgs {
     pub crypto: CryptoArgs,
 }
 
-/// The signer's credential: from a key file, or held by the environment's sources.
-enum SignerCredential {
-    File(Box<dyn SigningCredential>),
-    Held(SharedSigningCredential),
+/// How a signer is identified: a certificate with its key file, or a certificate, an email address or
+/// a subject key identifier that chooses a key the --crypto implementation holds.
+pub struct SignerChoice<'a> {
+    pub cert: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub email: Option<&'a str>,
+    pub skid: Option<&'a str>,
+    pub crypto: &'a CryptoArgs,
 }
 
-impl SignerCredential {
-    fn credential(&self) -> &dyn SigningCredential {
-        match self {
-            SignerCredential::File(c) => c.as_ref(),
-            SignerCredential::Held(c) => c.as_ref(),
-        }
-    }
-}
-
-/// The signing credential the arguments choose.
-fn signer_credential(args: &SignArgs, env: &mut CmsEnvironment) -> Result<SignerCredential> {
-    if let (Some(cert), Some(key)) = (&args.cert, &args.key) {
-        return Ok(SignerCredential::File(
+/// The signing credential `args` choose: from a key file, or held by a store, which is then
+/// registered on `env`.
+pub fn signer_credential(
+    args: &SignerChoice<'_>,
+    env: &mut CmsEnvironment,
+) -> Result<SharedSigningCredential> {
+    if let (Some(cert), Some(key)) = (args.cert, args.key) {
+        return Ok(Arc::from(
             args.crypto
                 .signing_credential(read_certificate(cert)?, &read_der(key)?)?,
         ));
@@ -454,7 +455,7 @@ fn signer_credential(args: &SignArgs, env: &mut CmsEnvironment) -> Result<Signer
     let store = args.crypto.store()?;
     store.register(env);
     let sid;
-    let (lookup, what) = if let Some(cert) = &args.cert {
+    let (lookup, what) = if let Some(cert) = args.cert {
         let cert = read_certificate(cert)?;
         let tbs = cert.tbs_certificate();
         sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
@@ -465,7 +466,7 @@ fn signer_credential(args: &SignArgs, env: &mut CmsEnvironment) -> Result<Signer
             SigningCredentialLookup::Identifier(&sid),
             format!("the certificate {}", display::name(tbs.subject())),
         )
-    } else if let Some(skid) = &args.skid {
+    } else if let Some(skid) = args.skid {
         sid = SignerIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(OctetString::new(
             from_hex(skid)?,
         )?));
@@ -473,7 +474,7 @@ fn signer_credential(args: &SignArgs, env: &mut CmsEnvironment) -> Result<Signer
             SigningCredentialLookup::Identifier(&sid),
             format!("subject key identifier {skid}"),
         )
-    } else if let Some(email) = &args.email {
+    } else if let Some(email) = args.email {
         (
             SigningCredentialLookup::EmailAddress(email),
             format!("the email address {email}"),
@@ -495,7 +496,7 @@ fn signer_credential(args: &SignArgs, env: &mut CmsEnvironment) -> Result<Signer
                 store.description(),
                 display::name(credential.certificate().tbs_certificate().subject())
             );
-            Ok(SignerCredential::Held(credential))
+            Ok(credential)
         }
         n => {
             let mut message = format!(
@@ -538,8 +539,17 @@ fn describe_briefly(cert: &Certificate) -> String {
 fn sign(args: &SignArgs) -> Result<bool> {
     let content = std::fs::read(&args.input).map_err(|e| format!("{}: {e}", args.input))?;
     let mut env = args.crypto.cms_environment(args.crypto.pki_environment()?);
-    let held = signer_credential(args, &mut env)?;
-    let credential = held.credential();
+    let held = signer_credential(
+        &SignerChoice {
+            cert: args.cert.as_deref(),
+            key: args.key.as_deref(),
+            email: args.email.as_deref(),
+            skid: args.skid.as_deref(),
+            crypto: &args.crypto,
+        },
+        &mut env,
+    )?;
+    let credential: &dyn SigningCredential = held.as_ref();
 
     let digest = args.digest.digest();
     let mut signer = Signer::explicit(credential).digest(digest);

@@ -204,7 +204,22 @@ alternate was rejected.
 
 AWS-LC performs the handshake's key exchange and record protection; the server's certificates and
 its handshake signature are verified by the `--crypto` choice. This is not an `s_client`: there is
-no session to type into, no STARTTLS and no client certificate.
+no session to type into and no STARTTLS.
+
+When the server asks for a certificate, `tls client` presents the one named as `cms sign` names
+its signer: `--cert` with `--key`, a PKCS #8 key that the `--crypto` choice signs the handshake
+with, or `--cert`, `--email` or `--skid` alone for a key that choice holds in a keychain, a
+certificate store or a PKCS #11 token. `--ca-cert` adds CA certificates to send after it. It then
+says whether the server asked, which signature scheme the key signed with, and whether the server
+refused the certificate. The scheme is chosen by the kind of key: RSASSA-PSS ahead of PKCS #1 v1.5
+for RSA, the curve's own hash for ECDSA, and the key's one scheme for Ed25519 and ML-DSA. A key
+holder that declines the scheme chosen fails the handshake: an RSA key that cannot sign with
+RSASSA-PSS is used only with a server that does not offer it.
+
+```sh
+certval tls client 127.0.0.1:4433 --anchor root.crt --cert client.crt --key client.p8
+certval tls client 127.0.0.1:4433 --anchor root.crt --crypto pkcs11 --pkcs11-module module.so --skid 3fa1...
+```
 
 `tls server` listens on the address given and takes connections, one at a time, until it is
 interrupted, or until it has taken as many as `--connections` says, when it exits with success if
@@ -470,8 +485,9 @@ algorithm, for `ca`, a CA of each signing key type and a delegated OCSP responde
 a self-signed certificate from each signing key, and for `ts`, openssl's timestamp authority with
 each RSA and EC key, whose responses `ts verify` must verify where `openssl ts -verify` does, and
 answering `ts query`'s requests, and for `tls`, `tls server` judging the client certificate
-`openssl s_client` presents, from each signing key and two it must reject, under every
-`--crypto` choice, PKCS #11 included when a module is named. For `pkcs12`, which takes no
+`openssl s_client` presents, from each signing key and two it must reject, and `openssl s_server`
+verifying the certificate and handshake signature of `tls client`, with each signing key and one
+certificate it must refuse, under every `--crypto` choice, PKCS #11 included when a module is named. For `pkcs12`, which takes no
 `--crypto`, each signing key and each choice of key derivation, cipher and MAC goes both ways
 between `pkcs12 create`, `pkcs12 inspect` and `openssl pkcs12`, in the software column. Each cell says whether the choice did
 the case alone (`ok`), with software's help (`sw`), declined it (`no`), or failed. It is not part
