@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs certval (certval-cli's command) against openssl: `certval cms` and `openssl cms` against
-# each other for the four operations both provide, and `certval ca`'s certificates, CRLs and OCSP
-# responses checked by openssl, under every --crypto choice the certval binary offers, and reports
+# each other for the four operations both provide, `certval ca`'s certificates, CRLs and OCSP
+# responses checked by openssl, and `certval tls server` judging the client certificate
+# `openssl s_client` presents, under every --crypto choice the certval binary offers, and reports
 # a matrix of what each choice did with each case.
 #
 #   decrypt  openssl encrypts, certval decrypts: RSA key transport (PKCS #1 v1.5, OAEP with
@@ -35,6 +36,13 @@
 #            And the other way round: certval ts query makes the request (each digest, a policy,
 #            no nonce, no certReq), openssl answers it, and openssl ts -verify and certval ts
 #            verify both accept the response
+#   tls      certval tls server takes one connection from openssl s_client and judges the client
+#            certificate it presents, on a loopback port the server picks: a certificate for each
+#            RSA, EC and ML-DSA key under TLS 1.3, RSA and P-256 under TLS 1.2, and two it must
+#            reject, a certificate under another CA and no certificate at all. The --crypto choice
+#            verifies the client's certificates and its handshake signature; the server's own key
+#            is a file that AWS-LC signs with under every choice, so pkcs11 needs no key on the
+#            token
 #
 # A test CA and keys are made with openssl in WORKDIR. ML-DSA needs openssl 3.5, and ML-KEM in CMS
 # 3.6; with an older openssl those cases are left out and the summary says so. One case is not
@@ -70,7 +78,7 @@
 #
 # Usage:
 #   scripts/openssl-interop.sh [-c CERTVAL] [-s OPENSSL] [-w WORKDIR] [--crypto LIST]
-#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req,ts]
+#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req,ts,tls]
 #                              [--pkcs11-module FILE] [--pkcs11-token LABEL] [--pkcs11-pin PIN]
 #                              [--log FILE] [--fips-lib-dir DIR]
 #
@@ -82,8 +90,8 @@
 #   --crypto LIST     the --crypto choices to run; defaults to every one the binary offers, without
 #                     pkcs11 when no module is named
 #   --ops LIST        run only these operations; issue, crl and ocsp are left out of the default
-#                     when the certval binary has no `ca` command, req when it has no `req`, and ts
-#                     when it has no `ts`
+#                     when the certval binary has no `ca` command, req when it has no `req`, ts
+#                     when it has no `ts`, and tls when it has no `tls server`
 #   --pkcs11-module, --pkcs11-token, --pkcs11-pin
 #                     the module, token label and user PIN for pkcs11; default to
 #                     $CERTVAL_PKCS11_MODULE, $CERTVAL_PKCS11_TOKEN_LABEL and
@@ -226,11 +234,14 @@ HAS_REQ=0
 certval req -h >/dev/null 2>&1 && HAS_REQ=1
 HAS_TS=0
 certval ts verify -h >/dev/null 2>&1 && HAS_TS=1
+HAS_TLS=0
+certval tls server -h >/dev/null 2>&1 && HAS_TLS=1
 if [ -z "$OPS" ]; then
     OPS=decrypt,encrypt,sign,verify
     if [ "$HAS_CA" = 1 ]; then OPS=$OPS,issue,crl,ocsp; else echo "certval has no ca command: issue, crl and ocsp left out"; fi
     if [ "$HAS_REQ" = 1 ]; then OPS=$OPS,req; else echo "certval has no req command: req left out"; fi
     if [ "$HAS_TS" = 1 ]; then OPS=$OPS,ts; else echo "certval has no ts command: ts left out"; fi
+    if [ "$HAS_TLS" = 1 ]; then OPS=$OPS,tls; else echo "certval has no tls server command: tls left out"; fi
 fi
 case ",$OPS," in
     *,issue,*|*,crl,*|*,ocsp,*) [ "$HAS_CA" = 1 ] || { echo "$CERTVAL has no ca command for issue, crl or ocsp" >&2; exit 2; } ;;
@@ -240,6 +251,9 @@ case ",$OPS," in
 esac
 case ",$OPS," in
     *,ts,*) [ "$HAS_TS" = 1 ] || { echo "$CERTVAL has no ts command" >&2; exit 2; } ;;
+esac
+case ",$OPS," in
+    *,tls,*) [ "$HAS_TLS" = 1 ] || { echo "$CERTVAL has no tls server command" >&2; exit 2; } ;;
 esac
 
 wanted() { case ",$OPS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
@@ -1085,6 +1099,89 @@ if wanted ts; then
     TS_CHAIN=(--chain "$PKI/tsa-p256.crt")
     ts_query_case "certval asks, no certReq" --no-cert-req
     TS_CHAIN=()
+fi
+
+# ---- tls: certval tls server judges the client certificate openssl s_client presents
+
+S_CLIENT_OUT=$WORK/s_client.out
+TLS_DONE=$WORK/tls.done
+TLS_SERVER_ARGS=()
+
+# tls_client KEY: waits for certval tls server to print the port it took, then connects to it with
+# openssl s_client, presenting KEY's certificate, or none when KEY is empty. Runs in the
+# background, beside the server, and gives up when the server has gone (TLS_DONE) without
+# listening.
+tls_client() {
+    local key=$1 port="" i args=()
+    [ -z "$key" ] || args=(-cert "$key.crt" -key "$key.key")
+    for i in $(seq 1 150); do
+        port=$(sed -n 's/^listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$CV_OUT")
+        [ -z "$port" ] || break
+        [ ! -e "$TLS_DONE" ] || return 0
+        sleep 0.1
+    done
+    [ -n "$port" ] || return 0
+    ossl s_client -connect "127.0.0.1:$port" ${args[@]+"${args[@]}"} </dev/null > "$S_CLIENT_OUT" 2>&1 || true
+    # An s_client that never connected would leave the server waiting for its one connection, so
+    # it is given one, with no certificate.
+    grep -q '^connection from' "$CV_OUT" \
+        || "$OPENSSL" s_client -connect "127.0.0.1:$port" </dev/null >/dev/null 2>&1 || true
+}
+
+# tls_once BACKEND KEY EXPECT [--only]: certval tls server, verifying with BACKEND, takes one
+# connection, from s_client with KEY's certificate. Whether its verdict was EXPECT, the line it
+# prints for the client: an accepted client with success, a rejected one with status 1.
+tls_once() {
+    local b=$1 key=$2 expect=$3 status=0 want=1 pid
+    shift 3
+    local cargs=(--crypto "$b")
+    [ "$b" != pkcs11 ] || cargs+=("${P11_ARGS[@]}")
+    : > "$CV_OUT"
+    : > "$S_CLIENT_OUT"
+    rm -f "$TLS_DONE"
+    tls_client "$key" &
+    pid=$!
+    cv tls server 127.0.0.1:0 --cert "$PKI/p256.crt" --key "$PKI/p256.key" --anchor "$PKI/ca.crt" \
+        --connections 1 ${TLS_SERVER_ARGS[@]+"${TLS_SERVER_ARGS[@]}"} "${cargs[@]}" "$@" || status=$?
+    : > "$TLS_DONE"
+    wait "$pid" || true
+    case $expect in accepted*) want=0 ;; esac
+    [ "$status" = "$want" ] && contains "$(cat "$CV_OUT")" "$expect"
+}
+
+# tls_case CASE KEY EXPECT: under each choice, with --only and then, if the verdict is not EXPECT,
+# with software behind the choice. The choice holds no key here, so there is no `no` or n/a.
+tls_case() {
+    CASE=$1; local key=$2 expect=$3 b only_said
+    logcase "$OP  $CASE"
+    for b in $BACKENDS; do
+        if tls_once "$b" "$key" "$expect" --only; then record "$b" ok; continue; fi
+        only_said="$(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"
+        if [ "$b" != software ] && tls_once "$b" "$key" "$expect"; then
+            note "$b" sw "with --only: $only_said"
+            record "$b" sw; continue
+        fi
+        note "$b" FAIL "$LAST_CMD"$'\n'"expected: $expect"$'\n'"with --only: $only_said"$'\n'"without: $(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"$'\n'"s_client: $(cat "$S_CLIENT_OUT")"
+        record "$b" FAIL
+    done
+}
+
+if wanted tls; then
+    OP=tls
+    echo "== tls (certval tls server judges the certificate openssl s_client presents)"
+    ossl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout stranger.key \
+        -out stranger.crt -subj "/CN=stranger" -days 2 2>/dev/null
+    TLS_SERVER_ARGS=(--tls13)
+    for k in $RSA_KEYS $EC_KEYS $DSA_KEYS; do
+        tls_case "$k client certificate, TLS 1.3" "$k" "accepted: the certificate the client sent"
+    done
+    TLS_SERVER_ARGS=(--tls12)
+    for k in rsa2048 p256; do
+        tls_case "$k client certificate, TLS 1.2" "$k" "accepted: the certificate the client sent"
+    done
+    TLS_SERVER_ARGS=()
+    tls_case "a certificate under another CA is rejected" stranger "rejected: UnknownIssuer"
+    tls_case "no client certificate is rejected" "" "rejected: the client sent no certificate"
 fi
 
 # ---- the matrix
