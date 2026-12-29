@@ -267,7 +267,7 @@ impl CryptoArgs {
         &self,
         certificate: Certificate,
         pkcs8: &[u8],
-    ) -> Result<Box<dyn SigningCredential>> {
+    ) -> Result<Box<dyn SigningCredential + Send + Sync>> {
         Ok(match self.crypto {
             Crypto::Software => Box::new(SoftwareSigningKey::from_pkcs8_der(certificate, pkcs8)?),
             #[cfg(all(feature = "openssl", not(windows)))]
@@ -357,7 +357,7 @@ fn security_framework_recipient(
 fn security_framework_signer(
     certificate: Certificate,
     pkcs8: &[u8],
-) -> Result<Box<dyn SigningCredential>> {
+) -> Result<Box<dyn SigningCredential + Send + Sync>> {
     #[cfg(feature = "cryptokit")]
     {
         use const_oid::db::fips204::{ID_ML_DSA_44, ID_ML_DSA_65, ID_ML_DSA_87};
