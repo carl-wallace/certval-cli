@@ -4,12 +4,17 @@
 //! The files are not carried here. `CERTVAL_CLI_EXAMPLES` names rust-pki's
 //! `certval/tests/examples` directory; when it is unset each test says so and passes, so `cargo
 //! test` is green on a machine without the checkout and covers what it says on one with it.
+//! The files in `tests/examples` are carried here, and their tests always run. One of those makes
+//! TLS handshakes over loopback.
 //!
 //! Exit codes: 0 for success (and for `verify`, a valid path), 1 for a `verify` that found no valid
 //! path, 2 for an error such as an unreadable file or a missing argument.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::{
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, ChildStdout, Command, Stdio},
+};
 
 const EXAMPLES: &str = "CERTVAL_CLI_EXAMPLES";
 
@@ -331,4 +336,133 @@ fn cms_verify_fetch_needs_trust_anchors() {
     let (code, _, err) = certval(&["cms", "verify", "--in", &ed25519("signed.der"), "--fetch"]);
     assert_eq!(code, 2);
     assert!(err.contains("--fetch needs trust anchors"), "{err}");
+}
+
+#[test]
+fn tls_client_needs_trust_anchors() {
+    let (code, _, err) = certval(&["tls", "client", "localhost:1"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("name trust anchors"), "{err}");
+}
+
+#[test]
+fn tls_server_needs_trust_anchors() {
+    let root = ed25519("root.der");
+    let (code, _, err) = certval(&[
+        "tls",
+        "server",
+        "127.0.0.1:0",
+        "--cert",
+        &root,
+        "--key",
+        &root,
+    ]);
+    assert_eq!(code, 2);
+    assert!(err.contains("name trust anchors"), "{err}");
+}
+
+#[test]
+fn tls_client_rejects_a_port_that_is_not_a_number() {
+    let (code, _, err) = certval(&["tls", "client", "localhost:https", "--store", "fpki"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("https is not a port"), "{err}");
+}
+
+/// The certificate that carries an alternate, and what it chains to, in `tests/examples/turducken`.
+fn turducken(name: &str) -> String {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/turducken/").to_owned() + name
+}
+
+/// A `certval tls server` that is stopped when the test ends, however it ends, so that a failed
+/// assertion does not leave it waiting for a connection. Its output is held open until then: a
+/// server whose output has gone is ended by its next line.
+struct TlsServer {
+    process: Child,
+    _output: BufReader<ChildStdout>,
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Starts `certval tls server` on a port of its choosing, for one connection, with the certificate
+/// that carries an alternate and the CA certificates of both its paths. Returns the server and the
+/// address it listens on.
+fn turducken_server() -> (TlsServer, String) {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_certval"))
+        .args(["tls", "server", "127.0.0.1:0", "--connections", "1"])
+        .args(["--cert", &turducken("cert.der")])
+        .args(["--cert", &turducken("classical-intermediate.der")])
+        .args(["--cert", &turducken("mldsa-intermediate.der")])
+        .args(["--key", &turducken("key.p8")])
+        // What a client's certificate would be judged with; no client here presents one.
+        .args(["--anchor", &turducken("root.der")])
+        .stdout(Stdio::piped())
+        // The server reports a client that turns its certificate down, which one case here does.
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the certval binary runs");
+    let mut output = BufReader::new(server.stdout.take().expect("the server's output is piped"));
+    let mut first_line = String::new();
+    output
+        .read_line(&mut first_line)
+        .expect("the server's output is read");
+    let server = TlsServer {
+        process: server,
+        _output: output,
+    };
+    let address = first_line
+        .trim()
+        .strip_prefix("listening on ")
+        .unwrap_or_else(|| panic!("the server did not say where it listens: {first_line}"))
+        .to_string();
+    (server, address)
+}
+
+/// Runs `certval tls client` against a new server that presents the certificate carrying an
+/// alternate, trusting only `anchor`, with `extra` arguments. Returns its exit code and output.
+fn tls_client_of_turducken_server(anchor: &str, extra: &[&str]) -> (i32, String) {
+    let (_server, address) = turducken_server();
+    let anchor = turducken(anchor);
+    let mut args = vec!["tls", "client", &address, "--anchor", &anchor];
+    args.extend(["--servername", "turducken.example"]);
+    args.extend(extra);
+    let (code, out, err) = certval(&args);
+    (code, out + &err)
+}
+
+#[test]
+fn tls_server_presents_a_certificate_that_carries_an_alternate() {
+    // Under the root of the certificate itself, the certificate is accepted.
+    let (code, out) = tls_client_of_turducken_server("root.der", &["--alternates"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("accepted: the certificate the server sent"),
+        "{out}"
+    );
+    assert!(
+        out.contains("anchor        CN=Turducken Classical Root"),
+        "{out}"
+    );
+
+    // Under the alternate's root, the alternate is accepted, when alternates are tried.
+    let (code, out) = tls_client_of_turducken_server("mldsa-root.der", &["--alternates"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("accepted: an alternate certificate"), "{out}");
+    assert!(
+        out.contains("anchor        CN=Turducken ML-DSA Root"),
+        "{out}"
+    );
+    assert!(
+        out.contains("intermediate  CN=Turducken ML-DSA Intermediate"),
+        "{out}"
+    );
+
+    // And the server is rejected when they are not.
+    let (code, out) = tls_client_of_turducken_server("mldsa-root.der", &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("rejected: UnknownIssuer"), "{out}");
 }

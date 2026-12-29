@@ -174,6 +174,65 @@ a file (`--data`), over a digest computed with the algorithm the token names (`-
 the answer to a saved request (`--query`, which needs a response), when the nonce and any policy
 the request named are checked too.
 
+### `certval tls` makes a TLS handshake and reports on the peer's certificate
+
+```sh
+certval tls client example.com --store webpki_root_certs
+certval tls client 127.0.0.1:4433 --servername example.com --anchor root.crt
+certval tls client example.com:8443 --anchor root.crt --revocation required --crl ca.crl
+certval tls client example.com --anchor pq-root.crt --alternates
+certval tls client example.com --store webpki_root_certs --tls12
+certval tls server 127.0.0.1:4433 --cert server.crt --key server.p8 --anchor root.crt
+```
+
+`tls client` makes a TLS 1.3 or 1.2 handshake (`--tls13` or `--tls12` offers only that one) and
+closes the connection. The server's certificate is judged
+inside the handshake by [certval-rustls](https://github.com/carl-wallace/certval-rustls) (a git
+dependency until it is published), as it would be in an application: nothing is fetched, and the
+path runs through the trust anchors and intermediates named as `verify` names them and the
+certificates the server sends. Prints what the server sent, accepted or not, then the protocol
+version, cipher suite and key exchange group, and the path the certificate was accepted through,
+with the DNS names and IP addresses the certificate is valid for, what settled each certificate's
+revocation status, when revocation is checked, and the policies the path is valid for.
+
+`--revocation` takes certval-rustls's levels, `required`, `required-for-end-entity`,
+`when-available` and `off`, with status from `--crl` and a stapled OCSP response. `--alternates`
+also tries the alternate certificates embedded in the server's certificate
+(draft-davidben-lamps-turducken-certs, experimental) when the certificate itself has no valid path,
+and says when one was accepted. `RUST_LOG=certval_rustls=debug` adds why a certificate or an
+alternate was rejected.
+
+AWS-LC performs the handshake's key exchange and record protection; the server's certificates and
+its handshake signature are verified by the `--crypto` choice. This is not an `s_client`: there is
+no session to type into, no STARTTLS and no client certificate.
+
+`tls server` listens on the address given and takes connections, one at a time, until it is
+interrupted, or until it has taken as many as `--connections` says, when it exits with success if
+every client was accepted. It asks each client for a certificate and closes the connection once
+the handshake ends. The client's certificate is judged inside the
+handshake by certval-rustls's `CertvalClientVerifier`, from the same trust anchors, intermediates,
+settings, `--revocation` level and CRLs as `tls client` takes, and the same is printed, less the
+names. A client that sends no certificate is rejected. The names of the CAs that issue clients'
+certificates, the lowest of the intermediates named, are sent to the client as hints. `--cert` is
+the server's own certificate, followed by its CA certificates, and `--key` its PKCS #8 private
+key, which AWS-LC signs the handshake with, whatever `--crypto` says. `openssl s_client -cert`
+makes a counterpart:
+
+```sh
+certval tls server 127.0.0.1:4433 --cert server.crt --key server.p8 --anchor root.crt --connections 1 &
+openssl s_client -connect 127.0.0.1:4433 -cert client.pem -key client-key.pem </dev/null
+```
+
+The server's own certificate may carry alternate certificates
+(draft-davidben-lamps-turducken-certs): the server sends it as it would any other, with the CA
+certificates of each alternate's path among `--cert`, and `tls client --alternates` is the
+counterpart that tries them. The alternates of a client's certificate are not tried.
+
+```sh
+certval tls server 127.0.0.1:4433 --cert server.crt --cert intermediates.pem --key server.p8 --anchor root.crt &
+certval tls client 127.0.0.1:4433 --servername example.com --anchor pq-root.crt --alternates
+```
+
 ### `certval ca` issues certificates, signs CRLs and answers OCSP requests
 
 ```sh
@@ -225,6 +284,37 @@ choose, as `openssl req -addext` does; with `--x509`, a self-signed certificate 
 `--days` and `--serial` as for `ca issue`. A key that cannot sign, such as an ML-KEM key, has no
 request: `ca issue --public-key` certifies it.
 
+### `certval pkcs12` puts a key and its certificate in a PKCS #12 file, and describes one
+
+```sh
+certval pkcs12 create --cert alice.crt --key alice.key --ca-cert ca.crt --out alice.p12
+certval pkcs12 create --cert alice.crt --key alice.key --out alice.p12 --friendly-name "Alice"
+certval pkcs12 inspect alice.p12
+```
+
+`create` writes the certificate, its PKCS #8 key and any `--ca-cert` certificates, through
+[certval-pkcs12](https://github.com/carl-wallace/certval-pkcs12). The certificates and the key are
+encrypted with PBES2 (`--kdf` chooses PBKDF2's function, HMAC-SHA-256 by default, and `--enc` the
+cipher, AES-256-CBC by default), and the file carries a password-based MAC (`--mac`, HMAC-SHA-256
+by default). `--iterations` applies to all three and is 600,000 by default. The certificate's bag
+and the key's carry the same random `localKeyID`, and the certificate's a friendly name: its
+subject's common name unless `--friendly-name` gives another. On Unix the file is created readable
+by its owner only.
+
+`inspect` prints how the file is protected, which needs no password: the MAC, and the encryption of
+each encrypted safe and each shrouded key. It then opens the file and describes the certificate,
+the key and each additional certificate, with their bags' friendly names and key identifiers. A
+wrong password is an error, and so is a key bag that does not hold a PKCS #8 private key. A file
+whose MAC is PBMAC1, or whose key is not shrouded, is described but not opened.
+
+The password is `--password`, or the `CERTVAL_PKCS12_PASSWORD` environment variable, or is typed at
+a prompt when neither is given; `create` asks for it twice. A password on the command line is
+visible in process listings and shell history.
+
+With the `legacy` feature, `create --legacy-pbe` protects the certificates and the key with
+PKCS #12's own triple-DES or 128-bit RC2 scheme, `--mac hmac-sha1` is offered, and `inspect` opens
+files protected by those and by 40-bit RC2: what older readers and writers use.
+
 ## Choosing the cryptography
 
 `verify` and the `cms` commands take `--crypto`, which chooses the implementation that performs
@@ -242,8 +332,8 @@ their cryptographic operations:
 The choice is registered ahead of software, so software answers only what it declines; `--only`
 leaves software out, so that every operation reaches the chosen implementation or fails. The private
 key operations of `cms decrypt` and `cms sign` are performed by the chosen implementation either
-way, so what its keys decline, such as ML-DSA signing by AWS-LC, or by Security.framework without
-`cryptokit`, fails with or without `--only`. A PKCS #8 `--key` is imported into the chosen implementation; PKCS #11 takes keys
+way, so what its keys decline, such as ECDSA on P-256 with SHA-384 by AWS-LC, or ML-DSA signing by
+Security.framework without `cryptokit`, fails with or without `--only`. A PKCS #8 `--key` is imported into the chosen implementation; PKCS #11 takes keys
 only from its token.
 
 `pkcs11` loads the module `--pkcs11-module` names and uses the token `--pkcs11-token` labels, or the
@@ -295,7 +385,7 @@ Four `--crypto` choices are built in without a feature:
 - `cng`, on Windows. CNG's ML-DSA and ML-KEM are always included, and used where the Windows
   version has them.
 
-Four feature gates add the rest.
+Four feature gates add the rest of the `--crypto` choices, and a fifth is for `pkcs12`.
 
 - `awslc` is enabled by default. It offers `--crypto aws-lc` on AWS-LC's ordinary build, which
   needs a C compiler.
@@ -307,6 +397,8 @@ Four feature gates add the rest.
 - `cryptokit` adds CryptoKit to `--crypto security-framework`, for ML-KEM-768/1024 encryption and
   decryption and ML-DSA-65/87 signing and verification. It needs Xcode's Swift toolchain with the
   26 SDK to build and macOS 26 to run, and does nothing elsewhere.
+- `legacy` adds PKCS #12's own password-based schemes (triple DES and RC2 with SHA-1) and the
+  HMAC-SHA-1 MAC to `pkcs12`, for files exchanged with readers and writers that have no PBES2.
 
 ```sh
 cargo install certval-cli --features openssl
@@ -324,14 +416,14 @@ FIPS build elsewhere, ship the library beside the binary and build with an rpath
 
 | Code | Meaning |
 |---|---|
-| 0 | success; for `verify`, at least one path is valid |
-| 1 | `verify` found no valid path; `ts request` or `ts verify`: the timestamp did not verify |
+| 0 | success; for `verify`, at least one path is valid; for `tls`, the peer's certificate was accepted |
+| 1 | `verify` found no valid path; `ts request` or `ts verify`: the timestamp did not verify; `tls`: the peer's certificate was rejected, or a client sent none |
 | 2 | an error: a file that cannot be read or decoded, a missing argument, a responder that cannot be reached |
 
 ## Not yet
 
-`pkcs12` is not here yet: it waits on a PKCS #12 builder on crates.io. `req` under `--crypto pkcs11` waits on certval-pkcs11 offering keys that have no
-certificate.
+`req` under `--crypto pkcs11` waits on certval-pkcs11 offering keys that have no certificate.
+`pkcs12 inspect` does not yet validate the certificate it finds or write out what the file holds.
 
 ## Testing
 
@@ -366,13 +458,22 @@ afterwards, then lists, signs with and decrypts with it through `--crypto pkcs11
 certval-pkcs11's tests do; with the module or PIN unset it says so and passes. CI runs it on
 SoftHSM.
 
+The `pkcs12` tests write a file from the example key and certificates and read it back, with each
+choice of key derivation, cipher and MAC. With the same openssl, `openssl pkcs12` reads what
+`pkcs12 create` writes and `pkcs12 inspect` reads what `openssl pkcs12 -export` writes, and each
+refuses a wrong password. With the `legacy` feature they cover triple DES, RC2 and the SHA-1 MAC;
+openssl writes 40-bit RC2 only with its legacy provider, and those files are skipped without it.
+
 `scripts/openssl-interop.sh` runs a wider matrix against openssl than the tests do, and prints it:
 every RSA, EC, ML-KEM and ML-DSA parameter set, each key transport, KDF, key wrap and content
 algorithm, for `ca`, a CA of each signing key type and a delegated OCSP responder, for `req`, a request and
 a self-signed certificate from each signing key, and for `ts`, openssl's timestamp authority with
 each RSA and EC key, whose responses `ts verify` must verify where `openssl ts -verify` does, and
-answering `ts query`'s requests, under every
-`--crypto` choice, PKCS #11 included when a module is named. Each cell says whether the choice did
+answering `ts query`'s requests, and for `tls`, `tls server` judging the client certificate
+`openssl s_client` presents, from each signing key and two it must reject, under every
+`--crypto` choice, PKCS #11 included when a module is named. For `pkcs12`, which takes no
+`--crypto`, each signing key and each choice of key derivation, cipher and MAC goes both ways
+between `pkcs12 create`, `pkcs12 inspect` and `openssl pkcs12`, in the software column. Each cell says whether the choice did
 the case alone (`ok`), with software's help (`sw`), declined it (`no`), or failed. It is not part
 of `cargo test`; `-h` gives its options.
 
@@ -385,8 +486,11 @@ OPENSSL=$(command -v openssl) scripts/openssl-interop.sh -c target/debug/certval
 changes one octet of one field (an encryptedKey, a KDF or wrap OID, the originator key, the GCM tag,
 nonce or icvLen, the CBC padding, the signature, a signed attribute, the digestAlgorithm; for `ts`,
 a timestamp response's status, signature, imprint, nonce, time, policy, serial number, ESSCertIDv2
-and eContentType), and certval must refuse the message for the reason the case names, under every
-`--crypto` choice. Each
+and eContentType; for `pkcs12`, a file's MAC, MAC salt and iteration count and, in a file without a
+MAC, the ciphertext, salt, IV and iteration count of the encrypted safe and of the shrouded key),
+and certval must refuse the message for the reason the case names, under every `--crypto` choice.
+Nothing authenticates a PKCS #12 file without a MAC, so those cases show that a failed decryption
+is reported, not that every change is caught. Each
 case runs unbroken first, as a control. Each cell says whether the choice refused it alone (`ok`),
 with software's help (`sw`), or declined (`no`), or whether certval accepted the broken message
 (`ACCEPTED`) or refused it for another reason (`REASON`). It is not part of `cargo test`; `-h`

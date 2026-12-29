@@ -4,6 +4,23 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 
 ## [Unreleased]
 
+- `pkcs12 create` puts a certificate, its PKCS #8 key and any CA certificates in a PKCS #12 file,
+  and `pkcs12 inspect` reports how a file is protected and what it holds, through certval-pkcs12
+  (a git dependency until it is published). The password is `--password`, the
+  `CERTVAL_PKCS12_PASSWORD` environment variable or a prompt. The `legacy` feature adds PKCS #12's
+  own triple-DES and RC2 schemes and the HMAC-SHA-1 MAC.
+- `tls server` listens for a TLS client, asks it for a certificate and reports how certval-rustls's
+  client verifier judged it. `--cert` and `--key` name the server's own certificate and PKCS #8 key.
+  It serves until interrupted, or for as many connections as `--connections` says.
+  Its certificate may carry alternate certificates for `tls client --alternates` to try.
+- `tls client` connects to a TLS server and reports how its certificate was judged by
+  certval-rustls (a git dependency until it is published): what the server sent, the protocol
+  version, cipher suite
+  and key exchange group, and the path the certificate was accepted through, with the names it is
+  valid for, what settled each certificate's revocation status and the policies the path is valid
+  for. `--revocation` takes certval-rustls's levels, `--tls12` and `--tls13` offer one version
+  only, and `--alternates` also tries alternate certificates
+  (draft-davidben-lamps-turducken-certs, experimental).
 - `ts request` requests a timestamp from an RFC 3161 authority and verifies the response,
   `ts query` writes a request without sending it, and `ts verify` verifies a saved response or
   token over a file, a digest or the request it answers, through certval-tsp (a git dependency

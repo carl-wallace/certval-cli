@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runs certval (certval-cli's command) against openssl: `certval cms` and `openssl cms` against
-# each other for the four operations both provide, and `certval ca`'s certificates, CRLs and OCSP
-# responses checked by openssl, under every --crypto choice the certval binary offers, and reports
+# each other for the four operations both provide, `certval ca`'s certificates, CRLs and OCSP
+# responses checked by openssl, `certval tls server` judging the client certificate
+# `openssl s_client` presents, and `certval pkcs12` and `openssl pkcs12` reading each other's
+# files, under every --crypto choice the certval binary offers, and reports
 # a matrix of what each choice did with each case.
 #
 #   decrypt  openssl encrypts, certval decrypts: RSA key transport (PKCS #1 v1.5, OAEP with
@@ -35,6 +37,25 @@
 #            And the other way round: certval ts query makes the request (each digest, a policy,
 #            no nonce, no certReq), openssl answers it, and openssl ts -verify and certval ts
 #            verify both accept the response
+#   tls      certval tls server takes one connection from openssl s_client and judges the client
+#            certificate it presents, on a loopback port the server picks: a certificate for each
+#            RSA, EC and ML-DSA key under TLS 1.3, RSA and P-256 under TLS 1.2, and two it must
+#            reject, a certificate under another CA and no certificate at all. The --crypto choice
+#            verifies the client's certificates and its handshake signature; the server's own key
+#            is a file that AWS-LC signs with under every choice, so pkcs11 needs no key on the
+#            token
+#   pkcs12   certval pkcs12 create writes a PKCS #12 file and openssl pkcs12 reads it, giving back
+#            the certificate and the key that went in: each RSA, EC and ML-DSA key, each --kdf,
+#            --enc and --mac, CA certificates and a friendly name, and a wrong password openssl
+#            must refuse. And the other way round: openssl pkcs12 -export writes and certval
+#            pkcs12 inspect reads, with each cipher and MAC digest, CA certificates and a name, no
+#            MAC, certificates left in the clear, an empty password, and a wrong password certval
+#            must refuse. PBMAC1 and a key left unshrouded are what certval does not read
+#            (unsupported). With a certval built with the legacy feature, 3DES, RC2 and a SHA-1
+#            MAC go both ways too, RC2 when openssl has its legacy provider. pkcs12 takes no
+#            --crypto, since certval-pkcs12 performs its own password-based encryption and MAC:
+#            its cells are software's, every other choice's are n/a, and it is left out when
+#            software is not among the choices
 #
 # A test CA and keys are made with openssl in WORKDIR. ML-DSA needs openssl 3.5, and ML-KEM in CMS
 # 3.6; with an older openssl those cases are left out and the summary says so. One case is not
@@ -60,7 +81,7 @@
 #   sw           the choice declined part of it and software answered (e.g. GCM under
 #                Security.framework)
 #   no           the choice declined, and software could not stand in, because the choice's own
-#                key performs the operation (e.g. ML-DSA signing under AWS-LC)
+#                key performs the operation (e.g. ECDSA on P-256 with SHA-384 under AWS-LC)
 #   n/a          the choice has no key for it (PKCS #11 holds only the keys pkcs11-tool can import)
 #   unsupported  certval does not support the case under any choice (ECDH with the SHA-1 KDF)
 #   FAIL         certval failed for a reason other than declining
@@ -70,7 +91,8 @@
 #
 # Usage:
 #   scripts/openssl-interop.sh [-c CERTVAL] [-s OPENSSL] [-w WORKDIR] [--crypto LIST]
-#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req,ts]
+#                              [--ops decrypt,encrypt,sign,verify,issue,crl,ocsp,req,ts,
+#                               tls,pkcs12]
 #                              [--pkcs11-module FILE] [--pkcs11-token LABEL] [--pkcs11-pin PIN]
 #                              [--log FILE] [--fips-lib-dir DIR]
 #
@@ -82,8 +104,9 @@
 #   --crypto LIST     the --crypto choices to run; defaults to every one the binary offers, without
 #                     pkcs11 when no module is named
 #   --ops LIST        run only these operations; issue, crl and ocsp are left out of the default
-#                     when the certval binary has no `ca` command, req when it has no `req`, and ts
-#                     when it has no `ts`
+#                     when the certval binary has no `ca` command, req when it has no `req`, ts
+#                     when it has no `ts`, tls when it has no `tls server`, and pkcs12 when it
+#                     has no `pkcs12`
 #   --pkcs11-module, --pkcs11-token, --pkcs11-pin
 #                     the module, token label and user PIN for pkcs11; default to
 #                     $CERTVAL_PKCS11_MODULE, $CERTVAL_PKCS11_TOKEN_LABEL and
@@ -226,11 +249,17 @@ HAS_REQ=0
 certval req -h >/dev/null 2>&1 && HAS_REQ=1
 HAS_TS=0
 certval ts verify -h >/dev/null 2>&1 && HAS_TS=1
+HAS_TLS=0
+certval tls server -h >/dev/null 2>&1 && HAS_TLS=1
+HAS_P12=0
+certval pkcs12 inspect -h >/dev/null 2>&1 && HAS_P12=1
 if [ -z "$OPS" ]; then
     OPS=decrypt,encrypt,sign,verify
     if [ "$HAS_CA" = 1 ]; then OPS=$OPS,issue,crl,ocsp; else echo "certval has no ca command: issue, crl and ocsp left out"; fi
     if [ "$HAS_REQ" = 1 ]; then OPS=$OPS,req; else echo "certval has no req command: req left out"; fi
     if [ "$HAS_TS" = 1 ]; then OPS=$OPS,ts; else echo "certval has no ts command: ts left out"; fi
+    if [ "$HAS_TLS" = 1 ]; then OPS=$OPS,tls; else echo "certval has no tls server command: tls left out"; fi
+    if [ "$HAS_P12" = 1 ]; then OPS=$OPS,pkcs12; else echo "certval has no pkcs12 command: pkcs12 left out"; fi
 fi
 case ",$OPS," in
     *,issue,*|*,crl,*|*,ocsp,*) [ "$HAS_CA" = 1 ] || { echo "$CERTVAL has no ca command for issue, crl or ocsp" >&2; exit 2; } ;;
@@ -240,6 +269,12 @@ case ",$OPS," in
 esac
 case ",$OPS," in
     *,ts,*) [ "$HAS_TS" = 1 ] || { echo "$CERTVAL has no ts command" >&2; exit 2; } ;;
+esac
+case ",$OPS," in
+    *,tls,*) [ "$HAS_TLS" = 1 ] || { echo "$CERTVAL has no tls server command" >&2; exit 2; } ;;
+esac
+case ",$OPS," in
+    *,pkcs12,*) [ "$HAS_P12" = 1 ] || { echo "$CERTVAL has no pkcs12 command" >&2; exit 2; } ;;
 esac
 
 wanted() { case ",$OPS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
@@ -1087,6 +1122,286 @@ if wanted ts; then
     TS_CHAIN=()
 fi
 
+# ---- tls: certval tls server judges the client certificate openssl s_client presents
+
+S_CLIENT_OUT=$WORK/s_client.out
+TLS_DONE=$WORK/tls.done
+TLS_SERVER_ARGS=()
+
+# tls_client KEY: waits for certval tls server to print the port it took, then connects to it with
+# openssl s_client, presenting KEY's certificate, or none when KEY is empty. Runs in the
+# background, beside the server, and gives up when the server has gone (TLS_DONE) without
+# listening.
+tls_client() {
+    local key=$1 port="" i args=()
+    [ -z "$key" ] || args=(-cert "$key.crt" -key "$key.key")
+    for i in $(seq 1 150); do
+        port=$(sed -n 's/^listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$CV_OUT")
+        [ -z "$port" ] || break
+        [ ! -e "$TLS_DONE" ] || return 0
+        sleep 0.1
+    done
+    [ -n "$port" ] || return 0
+    ossl s_client -connect "127.0.0.1:$port" ${args[@]+"${args[@]}"} </dev/null > "$S_CLIENT_OUT" 2>&1 || true
+    # An s_client that never connected would leave the server waiting for its one connection, so
+    # it is given one, with no certificate.
+    grep -q '^connection from' "$CV_OUT" \
+        || "$OPENSSL" s_client -connect "127.0.0.1:$port" </dev/null >/dev/null 2>&1 || true
+}
+
+# tls_once BACKEND KEY EXPECT [--only]: certval tls server, verifying with BACKEND, takes one
+# connection, from s_client with KEY's certificate. Whether its verdict was EXPECT, the line it
+# prints for the client: an accepted client with success, a rejected one with status 1.
+tls_once() {
+    local b=$1 key=$2 expect=$3 status=0 want=1 pid
+    shift 3
+    local cargs=(--crypto "$b")
+    [ "$b" != pkcs11 ] || cargs+=("${P11_ARGS[@]}")
+    : > "$CV_OUT"
+    : > "$S_CLIENT_OUT"
+    rm -f "$TLS_DONE"
+    tls_client "$key" &
+    pid=$!
+    cv tls server 127.0.0.1:0 --cert "$PKI/p256.crt" --key "$PKI/p256.key" --anchor "$PKI/ca.crt" \
+        --connections 1 ${TLS_SERVER_ARGS[@]+"${TLS_SERVER_ARGS[@]}"} "${cargs[@]}" "$@" || status=$?
+    : > "$TLS_DONE"
+    wait "$pid" || true
+    case $expect in accepted*) want=0 ;; esac
+    [ "$status" = "$want" ] && contains "$(cat "$CV_OUT")" "$expect"
+}
+
+# tls_case CASE KEY EXPECT: under each choice, with --only and then, if the verdict is not EXPECT,
+# with software behind the choice. The choice holds no key here, so there is no `no` or n/a.
+tls_case() {
+    CASE=$1; local key=$2 expect=$3 b only_said
+    logcase "$OP  $CASE"
+    for b in $BACKENDS; do
+        if tls_once "$b" "$key" "$expect" --only; then record "$b" ok; continue; fi
+        only_said="$(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"
+        if [ "$b" != software ] && tls_once "$b" "$key" "$expect"; then
+            note "$b" sw "with --only: $only_said"
+            record "$b" sw; continue
+        fi
+        note "$b" FAIL "$LAST_CMD"$'\n'"expected: $expect"$'\n'"with --only: $only_said"$'\n'"without: $(cat "$CV_OUT")"$'\n'"$(cat "$CV_ERR")"$'\n'"s_client: $(cat "$S_CLIENT_OUT")"
+        record "$b" FAIL
+    done
+}
+
+if wanted tls; then
+    OP=tls
+    echo "== tls (certval tls server judges the certificate openssl s_client presents)"
+    ossl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout stranger.key \
+        -out stranger.crt -subj "/CN=stranger" -days 2 2>/dev/null
+    TLS_SERVER_ARGS=(--tls13)
+    for k in $RSA_KEYS $EC_KEYS $DSA_KEYS; do
+        tls_case "$k client certificate, TLS 1.3" "$k" "accepted: the certificate the client sent"
+    done
+    TLS_SERVER_ARGS=(--tls12)
+    for k in rsa2048 p256; do
+        tls_case "$k client certificate, TLS 1.2" "$k" "accepted: the certificate the client sent"
+    done
+    TLS_SERVER_ARGS=()
+    tls_case "a certificate under another CA is rejected" stranger "rejected: UnknownIssuer"
+    tls_case "no client certificate is rejected" "" "rejected: the client sent no certificate"
+fi
+
+# ---- pkcs12: certval pkcs12 create writes and openssl reads; openssl writes and certval inspects
+
+P12_PASSWORD='certval openssl-interop'
+P12=$WORK/p12.p12
+# Arguments openssl needs to read or write what a case uses: -legacy for RC2.
+P12_OSSL_ARGS=()
+
+# p12_cell OUTCOME [TEXT]: the case's cell, which is software's; every other choice's is n/a.
+p12_cell() {
+    local b
+    for b in $BACKENDS; do
+        if [ "$b" = software ]; then record "$b" "$1"; else record "$b" n/a; fi
+    done
+    [ -z "${2:-}" ] || note software "$1" "$2"
+}
+
+# p12_same_der KIND FILE1 FILE2: whether the two PEM files (KIND x509, or pkey for the public
+# half of a private key) hold the same thing.
+p12_same_der() {
+    case $1 in
+        x509)
+            ossl x509 -in "$2" -outform DER -out "$WORK/p12-a.der" 2>/dev/null || return 1
+            ossl x509 -in "$3" -outform DER -out "$WORK/p12-b.der" 2>/dev/null || return 1 ;;
+        pkey)
+            ossl pkey -in "$2" -pubout -outform DER -out "$WORK/p12-a.der" 2>/dev/null || return 1
+            ossl pkey -in "$3" -pubout -outform DER -out "$WORK/p12-b.der" 2>/dev/null || return 1 ;;
+    esac
+    cmp -s "$WORK/p12-a.der" "$WORK/p12-b.der"
+}
+
+# p12_write_case CASE KEY ARGS...: certval pkcs12 create puts KEY and its certificate in a file,
+# with ARGS; openssl must give back that certificate and that key, the test CA's certificate
+# when ARGS has --ca-cert and the name when it has --friendly-name, and refuse another password.
+p12_write_case() {
+    CASE=$1; local key=$2 err arg name="" with_ca=0 pass=(-passin "pass:$P12_PASSWORD")
+    shift 2
+    logcase "$OP  $CASE"
+    for arg in "$@"; do
+        [ "$name" != next ] || name=$arg
+        case $arg in --ca-cert) with_ca=1 ;; --friendly-name) name=next ;; esac
+    done
+    rm -f "$P12"
+    if ! cv pkcs12 create --cert "$PKI/$key.crt" --key "$PKI/$key.key" --out "$P12" \
+            --password "$P12_PASSWORD" "$@"; then
+        p12_cell FAIL "$LAST_CMD"$'\n'"$(cat "$CV_ERR")"; return
+    fi
+    if ! err=$(ossl pkcs12 -in "$P12" -clcerts -nokeys -out "$WORK/p12-cert.pem" "${pass[@]}" \
+            ${P12_OSSL_ARGS[@]+"${P12_OSSL_ARGS[@]}"} 2>&1); then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"openssl pkcs12 did not read the file: $err"; return
+    fi
+    if ! p12_same_der x509 "$WORK/p12-cert.pem" "$PKI/$key.crt"; then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"the certificate openssl found is not $key.crt"; return
+    fi
+    if ! err=$(ossl pkcs12 -in "$P12" -nocerts -nodes -out "$WORK/p12-key.pem" "${pass[@]}" \
+            ${P12_OSSL_ARGS[@]+"${P12_OSSL_ARGS[@]}"} 2>&1); then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"openssl pkcs12 did not give the key: $err"; return
+    fi
+    if ! p12_same_der pkey "$WORK/p12-key.pem" "$PKI/$key.key"; then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"the key openssl found is not $key.key"; return
+    fi
+    if [ "$with_ca" = 1 ]; then
+        if ! ossl pkcs12 -in "$P12" -cacerts -nokeys -out "$WORK/p12-ca.pem" "${pass[@]}" \
+                ${P12_OSSL_ARGS[@]+"${P12_OSSL_ARGS[@]}"} 2>/dev/null \
+                || ! p12_same_der x509 "$WORK/p12-ca.pem" "$PKI/ca.crt"; then
+            p12_cell DIFFER "$LAST_CMD"$'\n'"the CA certificate openssl found is not ca.crt"; return
+        fi
+    fi
+    if [ -n "$name" ] && ! grep -q "friendlyName: $name\$" "$WORK/p12-cert.pem"; then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"openssl does not show the name $name: $(grep friendlyName "$WORK/p12-cert.pem" || true)"
+        return
+    fi
+    if ossl pkcs12 -in "$P12" -noout -passin "pass:not $P12_PASSWORD" \
+            ${P12_OSSL_ARGS[@]+"${P12_OSSL_ARGS[@]}"} >/dev/null 2>&1; then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"openssl opened the file with another password"; return
+    fi
+    p12_cell ok
+}
+
+# p12_read_case CASE KEY EXPECT SHOWS OPENSSL_ARGS...: openssl pkcs12 -export puts KEY and its
+# certificate in a file, with OPENSSL_ARGS; certval pkcs12 inspect must show the certificate, the
+# key's algorithm and each line of SHOWS (fixed strings, one a line), and refuse another password.
+# With an EXPECT of unsupported, certval must refuse the file instead. An OPENSSL_ARGS of
+# -passout sets the password, which is otherwise the script's.
+p12_read_case() {
+    CASE=$1; local key=$2 expect=$3 shows=$4 err line arg password=$P12_PASSWORD next=0
+    shift 4
+    logcase "$OP  $CASE"
+    for arg in "$@"; do
+        [ "$next" = 0 ] || { password=${arg#pass:}; next=0; }
+        [ "$arg" != -passout ] || next=1
+    done
+    local pass=()
+    [ "$password" != "$P12_PASSWORD" ] || pass=(-passout "pass:$P12_PASSWORD")
+    rm -f "$P12"
+    if ! err=$(ossl pkcs12 -export -in "$key.crt" -inkey "$key.key" -out "$P12" \
+            ${pass[@]+"${pass[@]}"} "$@" 2>&1); then
+        p12_cell OSSL "openssl pkcs12 -export $*: $err"; return
+    fi
+    if ! cv pkcs12 inspect "$P12" --password "$password"; then
+        if [ "$expect" = unsupported ]; then p12_cell unsupported; return; fi
+        p12_cell FAIL "$LAST_CMD"$'\n'"$(cat "$CV_ERR")"; return
+    fi
+    if [ "$expect" = unsupported ]; then
+        p12_cell DIFFER "expected unsupported, but certval succeeded: $LAST_CMD"; return
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if ! grep -qF -- "$line" "$CV_OUT"; then
+            p12_cell DIFFER "$LAST_CMD"$'\n'"certval does not show: $line"$'\n'"$(cat "$CV_OUT")"; return
+        fi
+    done <<EOT
+    Subject:     CN=$key
+Private key:
+$shows
+EOT
+    if cv pkcs12 inspect "$P12" --password "not $password"; then
+        p12_cell DIFFER "$LAST_CMD"$'\n'"certval opened the file with another password"; return
+    fi
+    p12_cell ok
+}
+
+P12_LEFT_OUT=
+if wanted pkcs12; then
+    case " $BACKENDS " in
+        *" software "*) ;;
+        *) P12_LEFT_OUT="left out: pkcs12 (it takes no --crypto and runs as software, which is not among the choices)" ;;
+    esac
+fi
+if wanted pkcs12 && [ -z "$P12_LEFT_OUT" ]; then
+    OP=pkcs12
+    echo "== pkcs12 (certval writes and openssl reads; openssl writes and certval inspects)"
+    AES256='PBES2: AES-256-CBC, PBKDF2 with HMAC-SHA-256'
+    # 2048 iterations where the case is not about the count, to keep the run short.
+    for k in $RSA_KEYS $EC_KEYS $DSA_KEYS; do
+        p12_write_case "certval writes $k" "$k" --iterations 2048
+    done
+    p12_write_case "certval writes p256, its defaults" p256
+    for kdf in pbkdf2-sha256 pbkdf2-sha384 pbkdf2-sha512; do
+        p12_write_case "certval writes p256 --kdf $kdf" p256 --iterations 2048 --kdf "$kdf"
+    done
+    for enc in aes128-cbc aes192-cbc aes256-cbc; do
+        p12_write_case "certval writes p256 --enc $enc" p256 --iterations 2048 --enc "$enc"
+    done
+    for mac in hmac-sha256 hmac-sha384 hmac-sha512; do
+        p12_write_case "certval writes p256 --mac $mac" p256 --iterations 2048 --mac "$mac"
+    done
+    p12_write_case "certval writes p256 with the CA and a name" p256 --iterations 2048 \
+        --ca-cert "$PKI/ca.crt" --friendly-name "a friendly name"
+
+    for k in $RSA_KEYS $EC_KEYS $DSA_KEYS; do
+        p12_read_case "openssl writes $k" "$k" ok "MAC verified"
+    done
+    for cipher in AES-128-CBC AES-192-CBC AES-256-CBC; do
+        p12_read_case "openssl writes p256 $cipher" p256 ok \
+            "Encrypted safe:  PBES2: $cipher, PBKDF2 with HMAC-SHA-256"$'\n'"Shrouded key:    PBES2: $cipher, PBKDF2 with HMAC-SHA-256" \
+            -certpbe "$cipher" -keypbe "$cipher"
+    done
+    for digest in SHA256:SHA-256 SHA384:SHA-384 SHA512:SHA-512; do
+        p12_read_case "openssl writes p256 -macalg ${digest%%:*}" p256 ok \
+            "MAC:             HMAC-${digest#*:}, 2048 iterations"$'\n'"MAC verified" -macalg "${digest%%:*}"
+    done
+    p12_read_case "openssl writes p256 -iter 10000" p256 ok \
+        "MAC:             HMAC-SHA-256, 10000 iterations"$'\n'"Encrypted safe:  $AES256, 10000 iterations" -iter 10000
+    p12_read_case "openssl writes p256 with the CA and a name" p256 ok \
+        "    Name:        a friendly name"$'\n'"Additional certificate:"$'\n'"    Subject:     CN=certval openssl-interop CA" \
+        -certfile ca.crt -name "a friendly name"
+    p12_read_case "openssl writes p256 without a MAC" p256 ok "MAC:             none" -nomac
+    p12_read_case "openssl writes p256, certificates in the clear" p256 ok "Shrouded key:    $AES256" -certpbe NONE
+    p12_read_case "openssl writes p256, an empty password" p256 ok "MAC verified" -passout pass:
+    p12_read_case "openssl writes p256, the key unshrouded" p256 unsupported "" -keypbe NONE
+    if contains "$("$OPENSSL" pkcs12 -help 2>&1)" pbmac1_pbkdf2; then
+        p12_read_case "openssl writes p256 with PBMAC1" p256 unsupported "" -pbmac1_pbkdf2
+    else
+        P12_LEFT_OUT="left out of pkcs12: PBMAC1 (openssl $version has no -pbmac1_pbkdf2)"
+    fi
+
+    if contains "$(certval pkcs12 create -h 2>&1)" legacy-pbe; then
+        p12_write_case "certval writes p256 --legacy-pbe sha-3des" p256 --iterations 2048 --legacy-pbe sha-3des
+        p12_write_case "certval writes p256 --mac hmac-sha1" p256 --iterations 2048 --mac hmac-sha1
+        p12_read_case "openssl writes p256 with 3DES" p256 ok "MAC verified" \
+            -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES
+        p12_read_case "openssl writes p256 -macalg SHA1" p256 ok "MAC:             HMAC-SHA-1"$'\n'"MAC verified" -macalg SHA1
+        p12_read_case "openssl writes p256 with 3DES and AES" p256 ok "Shrouded key:    $AES256" \
+            -certpbe PBE-SHA1-3DES
+        if ossl list -providers -provider legacy >/dev/null 2>&1; then
+            P12_OSSL_ARGS=(-legacy)
+            p12_write_case "certval writes p256 --legacy-pbe sha-rc2-128" p256 --iterations 2048 --legacy-pbe sha-rc2-128
+            P12_OSSL_ARGS=()
+            p12_read_case "openssl writes p256 with RC2-40 (its -legacy)" p256 ok "MAC verified" -legacy
+        else
+            P12_LEFT_OUT="${P12_LEFT_OUT:+$P12_LEFT_OUT"$'\n'"}left out of pkcs12: RC2 (openssl has no legacy provider)"
+        fi
+    else
+        P12_LEFT_OUT="${P12_LEFT_OUT:+$P12_LEFT_OUT"$'\n'"}left out of pkcs12: 3DES, RC2 and a SHA-1 MAC (certval is built without the legacy feature)"
+    fi
+fi
+
 # ---- the matrix
 
 {
@@ -1098,6 +1413,7 @@ fi
     [ "$PQ_SIG" = 1 ] || echo "left out: ML-DSA (openssl $version is older than 3.5)"
     [ "$PQ_KEM" = 1 ] || echo "left out: ML-KEM (openssl $version is older than 3.6)"
     ! wanted ts || [ -z "$DSA_KEYS" ] || echo "left out of ts: ML-DSA authorities (openssl ts cannot sign with ML-DSA)"
+    [ -z "$P12_LEFT_OUT" ] || printf '%s\n' "$P12_LEFT_OUT"
     echo
     awk -F '\t' -v backends="$BACKENDS" '
         BEGIN { nb = split(backends, b, " "); w = 52 }
