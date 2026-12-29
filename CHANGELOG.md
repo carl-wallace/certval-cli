@@ -5,7 +5,7 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 ## [Unreleased]
 
 - `tls client` presents a certificate when the server asks for one: `--cert` with `--key`, signed
-  with by the `--crypto` choice, or `--cert`, `--email` or `--skid` for a key that choice holds in
+  by the `--crypto` choice, or `--cert`, `--email` or `--skid` for a key that choice holds in
   a keychain, a certificate store or a PKCS #11 token, with `--ca-cert` for the CA certificates to
   send.
 - `pkcs12 create` puts a certificate, its PKCS #8 key and any CA certificates in a PKCS #12 file,
