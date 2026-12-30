@@ -43,8 +43,8 @@ certval = { version = "0.2.0-rc.6", features = ["remote", "rsa", "pqc", "eddsa"]
 certval-cms = { version = "0.1.0-rc.4", features = ["pqc"] }
 # From git until certval-tsp is published.
 certval-tsp = { git = "https://github.com/carl-wallace/certval-tsp", branch = "main", features = ["remote", "rsa", "pqc"] }
-# From git until certval-rustls is published. The turducken feature is experimental there.
-certval-rustls = { git = "https://github.com/carl-wallace/certval-rustls", branch = "main", features = ["rsa", "eddsa", "pqc", "turducken"] }
+# From git until certval-rustls is published. The alternates feature is experimental there.
+certval-rustls = { git = "https://github.com/carl-wallace/certval-rustls", branch = "main", features = ["rsa", "eddsa", "pqc", "alternates"] }
 certval-awslc = { version = "0.1.0-rc.3", default-features = false, features = ["cms"] }
 certval-pkcs11 = { version = "0.1.0-rc.1", features = ["cms"] }
 # From git until certval-pkcs12 is published.

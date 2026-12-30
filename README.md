@@ -199,7 +199,7 @@ revocation status, when revocation is checked, and the policies the path is vali
 `when-available` and `off`, with status from `--crl` and a stapled OCSP response. `--alternates`
 also tries the alternate certificates embedded in the server's certificate
 (draft-davidben-lamps-turducken-certs, experimental) when the certificate itself has no valid path,
-and says when one was accepted. `RUST_LOG=certval_rustls=debug` adds why a certificate or an
+or before it with `--alternates=inner-first`, and says when one was accepted. `RUST_LOG=certval_rustls=debug` adds why a certificate or an
 alternate was rejected.
 
 AWS-LC performs the handshake's key exchange and record protection; the server's certificates and
@@ -241,11 +241,21 @@ openssl s_client -connect 127.0.0.1:4433 -cert client.pem -key client-key.pem </
 The server's own certificate may carry alternate certificates
 (draft-davidben-lamps-turducken-certs): the server sends it as it would any other, with the CA
 certificates of each alternate's path among `--cert`, and `tls client --alternates` is the
-counterpart that tries them. The alternates of a client's certificate are not tried.
+counterpart that tries them.
 
 ```sh
 certval tls server 127.0.0.1:4433 --cert server.crt --cert intermediates.pem --key server.p8 --anchor root.crt &
 certval tls client 127.0.0.1:4433 --servername example.com --anchor pq-root.crt --alternates
+```
+
+A client's certificate may carry them too. `tls server --alternates` tries them, in the order
+`tls client` does, and says when one was accepted. Clients do not always send the CA
+certificates of an alternate's path, browsers among them, so `--chain` names them. With
+`--alternates` no CA names are sent as hints: they could name an alternate's issuer and not that of
+the certificate the client holds, and the client would then not offer it.
+
+```sh
+certval tls server 127.0.0.1:4433 --cert server.crt --key server.p8 --anchor pq-root.crt --chain pq-ca.crt --alternates
 ```
 
 ### `certval ca` issues certificates, signs CRLs and answers OCSP requests

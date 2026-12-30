@@ -11,7 +11,7 @@
 //! path, 2 for an error such as an unreadable file or a missing argument.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::{Child, ChildStdout, Command, Stdio},
 };
@@ -378,7 +378,7 @@ fn turducken(name: &str) -> String {
 /// server whose output has gone is ended by its next line.
 struct TlsServer {
     process: Child,
-    _output: BufReader<ChildStdout>,
+    output: BufReader<ChildStdout>,
 }
 
 impl Drop for TlsServer {
@@ -389,17 +389,16 @@ impl Drop for TlsServer {
 }
 
 /// Starts `certval tls server` on a port of its choosing, for one connection, with the certificate
-/// that carries an alternate and the CA certificates of both its paths. Returns the server and the
-/// address it listens on.
-fn turducken_server() -> (TlsServer, String) {
+/// that carries an alternate and the CA certificates of both its paths. `trust` is what it judges
+/// a client's certificate with. Returns the server and the address it listens on.
+fn turducken_server(trust: &[&str]) -> (TlsServer, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_certval"))
         .args(["tls", "server", "127.0.0.1:0", "--connections", "1"])
         .args(["--cert", &turducken("cert.der")])
         .args(["--cert", &turducken("classical-intermediate.der")])
         .args(["--cert", &turducken("mldsa-intermediate.der")])
         .args(["--key", &turducken("key.p8")])
-        // What a client's certificate would be judged with; no client here presents one.
-        .args(["--anchor", &turducken("root.der")])
+        .args(trust)
         .stdout(Stdio::piped())
         // The server reports a client that turns its certificate down, which one case here does.
         .stderr(Stdio::null())
@@ -412,7 +411,7 @@ fn turducken_server() -> (TlsServer, String) {
         .expect("the server's output is read");
     let server = TlsServer {
         process: server,
-        _output: output,
+        output,
     };
     let address = first_line
         .trim()
@@ -425,7 +424,8 @@ fn turducken_server() -> (TlsServer, String) {
 /// Runs `certval tls client` against a new server that presents the certificate carrying an
 /// alternate, trusting only `anchor`, with `extra` arguments. Returns its exit code and output.
 fn tls_client_of_turducken_server(anchor: &str, extra: &[&str]) -> (i32, String) {
-    let (_server, address) = turducken_server();
+    // No client here presents a certificate for this anchor to judge.
+    let (_server, address) = turducken_server(&["--anchor", &turducken("root.der")]);
     let anchor = turducken(anchor);
     let mut args = vec!["tls", "client", &address, "--anchor", &anchor];
     args.extend(["--servername", "turducken.example"]);
@@ -461,7 +461,26 @@ fn tls_server_presents_a_certificate_that_carries_an_alternate() {
         "{out}"
     );
 
-    // And the server is rejected when they are not.
+    // Under both roots, the order decides.
+    let mldsa_root = turducken("mldsa-root.der");
+    for (alternates, accepted) in [
+        ("--alternates", "accepted: the certificate the server sent"),
+        (
+            "--alternates=outer-first",
+            "accepted: the certificate the server sent",
+        ),
+        (
+            "--alternates=inner-first",
+            "accepted: an alternate certificate",
+        ),
+    ] {
+        let extra = ["--anchor", &mldsa_root, alternates];
+        let (code, out) = tls_client_of_turducken_server("root.der", &extra);
+        assert_eq!(code, 0, "{alternates}: {out}");
+        assert!(out.contains(accepted), "{alternates}: {out}");
+    }
+
+    // Under the alternate's root alone, the server is rejected when alternates are not tried.
     let (code, out) = tls_client_of_turducken_server("mldsa-root.der", &[]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("rejected: UnknownIssuer"), "{out}");
@@ -470,7 +489,7 @@ fn tls_server_presents_a_certificate_that_carries_an_alternate() {
 /// Runs `certval tls client` against a new server, presenting the server's own certificate and
 /// key as the client's, with `extra` arguments. Returns its exit code and output.
 fn tls_client_with_a_certificate(extra: &[&str]) -> (i32, String) {
-    let (_server, address) = turducken_server();
+    let (_server, address) = turducken_server(&["--anchor", &turducken("root.der")]);
     let (anchor, cert, key) = (
         turducken("root.der"),
         turducken("cert.der"),
@@ -499,6 +518,72 @@ fn tls_client_presents_a_certificate_when_asked() {
             "{version}: {out}"
         );
     }
+}
+
+/// Runs a new server that trusts only the root of the alternate in the client's certificate, with
+/// `extra` arguments, against a client that sends that certificate without any CA certificate, as
+/// some browsers do. Returns the server's exit code and output.
+fn tls_server_of_turducken_client(extra: &[&str]) -> (i32, String) {
+    let (anchor, chain) = (
+        turducken("mldsa-root.der"),
+        turducken("mldsa-intermediate.der"),
+    );
+    let mut trust = vec!["--anchor", &anchor, "--chain", &chain];
+    trust.extend(extra);
+    let (mut server, address) = turducken_server(&trust);
+    // What the client makes of it is not looked at: the verdict is the server's.
+    certval(&[
+        "tls",
+        "client",
+        &address,
+        "--servername",
+        "turducken.example",
+        "--anchor",
+        &turducken("root.der"),
+        "--cert",
+        &turducken("cert.der"),
+        "--key",
+        &turducken("key.p8"),
+    ]);
+    let mut out = String::new();
+    server
+        .output
+        .read_to_string(&mut out)
+        .expect("the server's output is read");
+    let status = server.process.wait().expect("the server exits");
+    (status.code().expect("the server was not killed"), out)
+}
+
+#[test]
+fn tls_server_tries_the_alternates_of_a_clients_certificate_when_asked() {
+    let (code, out) = tls_server_of_turducken_client(&["--alternates"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("client sent 1 certificate(s)"), "{out}");
+    assert!(out.contains("accepted: an alternate certificate"), "{out}");
+    assert!(
+        out.contains("anchor        CN=Turducken ML-DSA Root"),
+        "{out}"
+    );
+
+    // With the certificate's own root trusted too, the order decides.
+    let root = turducken("root.der");
+    let intermediate = turducken("classical-intermediate.der");
+    for (alternates, accepted) in [
+        ("--alternates", "accepted: the certificate the client sent"),
+        (
+            "--alternates=inner-first",
+            "accepted: an alternate certificate",
+        ),
+    ] {
+        let extra = ["--anchor", &root, "--chain", &intermediate, alternates];
+        let (code, out) = tls_server_of_turducken_client(&extra);
+        assert_eq!(code, 0, "{alternates}: {out}");
+        assert!(out.contains(accepted), "{alternates}: {out}");
+    }
+
+    let (code, out) = tls_server_of_turducken_client(&[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("rejected: UnknownIssuer"), "{out}");
 }
 
 #[test]
