@@ -16,7 +16,8 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 - `tls server` listens for a TLS client, asks it for a certificate and reports how certval-rustls's
   client verifier judged it. `--cert` and `--key` name the server's own certificate and PKCS #8 key.
   It serves until interrupted, or for as many connections as `--connections` says.
-  Its certificate may carry alternate certificates for `tls client --alternates` to try.
+  Its certificate may carry alternate certificates for `tls client --alternates` to try, and its
+  own `--alternates` tries those in a client's certificate.
 - `tls client` connects to a TLS server and reports how its certificate was judged by
   certval-rustls (a git dependency until it is published): what the server sent, the protocol
   version, cipher suite
@@ -24,7 +25,8 @@ an increase to the minimum supported Rust version is not treated as a breaking c
   valid for, what settled each certificate's revocation status and the policies the path is valid
   for. `--revocation` takes certval-rustls's levels, `--tls12` and `--tls13` offer one version
   only, and `--alternates` also tries alternate certificates
-  (draft-davidben-lamps-turducken-certs, experimental).
+  (draft-davidben-lamps-turducken-certs, experimental), before the certificate itself with
+  `--alternates=inner-first`.
 - `ts request` requests a timestamp from an RFC 3161 authority and verifies the response,
   `ts query` writes a request without sending it, and `ts verify` verifies a saved response or
   token over a file, a digest or the request it answers, through certval-tsp (a git dependency

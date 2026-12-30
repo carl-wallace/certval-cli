@@ -47,7 +47,8 @@ use certval::{
     RevocationSource,
 };
 use certval_rustls::{
-    set_revocation_checking, CertvalClientVerifier, CertvalServerVerifier, RevocationChecking,
+    set_revocation_checking, AlternateChecking, CertvalClientVerifier, CertvalServerVerifier,
+    RevocationChecking,
 };
 
 use crate::{
@@ -92,6 +93,24 @@ pub enum Revocation {
     WhenAvailable,
     /// Revocation is not checked
     Off,
+}
+
+/// When the alternate certificates embedded in the peer's certificate are tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Alternates {
+    /// After the peer's certificate itself, when that has no valid path
+    OuterFirst,
+    /// Before the peer's certificate itself
+    InnerFirst,
+}
+
+impl From<Alternates> for AlternateChecking {
+    fn from(alternates: Alternates) -> Self {
+        match alternates {
+            Alternates::OuterFirst => AlternateChecking::OuterFirst,
+            Alternates::InnerFirst => AlternateChecking::InnerFirst,
+        }
+    }
 }
 
 /// What both sides take: the versions offered, and what the peer's certificate is judged with.
@@ -157,11 +176,12 @@ pub struct ClientArgs {
     #[arg(long, value_name = "NAME")]
     pub servername: Option<String>,
 
-    /// Also try the alternate certificates embedded in the server's certificate, when the
-    /// certificate itself has no valid path. Experimental: it follows
+    /// Also try the alternate certificates embedded in the server's certificate, after that
+    /// certificate itself unless the order says otherwise. Experimental: it follows
     /// draft-davidben-lamps-turducken-certs and will change with it
-    #[arg(long)]
-    pub alternates: bool,
+    #[arg(long, value_enum, value_name = "ORDER", num_args = 0..=1, require_equals = true,
+        default_missing_value = "outer-first")]
+    pub alternates: Option<Alternates>,
 
     /// The certificate to present when the server asks for one, DER or PEM. Without --key, it
     /// chooses the key the --crypto implementation holds for it
@@ -211,6 +231,15 @@ pub struct ServerArgs {
     /// the server takes connections, one at a time, until it is interrupted
     #[arg(long, value_name = "COUNT")]
     pub connections: Option<usize>,
+
+    /// Also try the alternate certificates embedded in a client's certificate, after that
+    /// certificate itself unless the order says otherwise. No CA names are then sent to clients as
+    /// hints, since they could name an alternate's issuer and not that of the certificate the
+    /// client holds. Experimental: it follows draft-davidben-lamps-turducken-certs and will change
+    /// with it
+    #[arg(long, value_enum, value_name = "ORDER", num_args = 0..=1, require_equals = true,
+        default_missing_value = "outer-first")]
+    pub alternates: Option<Alternates>,
 
     #[command(flatten)]
     pub common: CommonArgs,
@@ -602,6 +631,26 @@ fn rustls_error(e: &io::Error) -> Option<&rustls::Error> {
     e.get_ref()?.downcast_ref::<rustls::Error>()
 }
 
+/// Prints which certificate of the peer's, a `server` or a `client`, was accepted: the one it sent,
+/// or an alternate embedded in that one.
+fn print_accepted(
+    peer: &str,
+    peer_certificates: Option<&PeerCertificates>,
+    path: &CertificationPath,
+) {
+    let accepted = path.target.as_bytes();
+    match peer_certificates.is_some_and(|certificates| certificates.end_entity == accepted) {
+        true => println!("accepted: the certificate the {peer} sent"),
+        false => {
+            let tbs = path.target.decoded().tbs_certificate();
+            println!(
+                "accepted: an alternate certificate, serial number {}",
+                display::hex(tbs.serial_number().as_bytes())
+            );
+        }
+    }
+}
+
 /// Prints how a client's handshake went: what it sent, and the verdict on its certificate, with the
 /// path when it was accepted. Returns whether it was. A handshake that failed for another reason
 /// is reported as an error and the client counted as not accepted, for the server to carry on.
@@ -634,7 +683,7 @@ async fn report_client(
     let (_socket, connection) = stream.get_ref();
     print_connection(connection);
     if let Some((path, results)) = &accepted {
-        println!("accepted: the certificate the client sent");
+        print_accepted("client", peer_certificates.as_ref(), path);
         print_path(path);
         print_results(path, results, checks_revocation);
     }
@@ -660,8 +709,8 @@ async fn client(args: &ClientArgs) -> Result<bool> {
                 *accepted = Some((path.clone(), results.clone()));
             }
         });
-    if args.alternates {
-        verifier = verifier.with_alternates();
+    if let Some(alternates) = args.alternates {
+        verifier = verifier.with_alternates(alternates.into());
     }
     let peer_certificates: Arc<Mutex<Option<PeerCertificates>>> = Arc::default();
     let server_verifier_plus = CertvalServerVerifierPlus {
@@ -713,21 +762,8 @@ async fn client(args: &ClientArgs) -> Result<bool> {
 
     if let Ok(Some((path, results))) = accepted.lock().as_deref() {
         let peer_certificates = peer_certificates.lock();
-        let server_certificate = peer_certificates
-            .as_deref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|peer_certificates| &peer_certificates.end_entity);
-        match server_certificate.is_some_and(|certificate| certificate == path.target.as_bytes()) {
-            true => println!("accepted: the certificate the server sent"),
-            false => {
-                let tbs = path.target.decoded().tbs_certificate();
-                println!(
-                    "accepted: an alternate certificate, serial number {}",
-                    display::hex(tbs.serial_number().as_bytes())
-                );
-            }
-        }
+        let peer_certificates = peer_certificates.as_deref().ok().and_then(Option::as_ref);
+        print_accepted("server", peer_certificates, path);
         print_path(path);
         print_names(path);
         print_results(path, results, checks_revocation);
@@ -779,13 +815,21 @@ async fn server(args: &ServerArgs) -> Result<bool> {
     let observed = accepted.clone();
     // A client certificate is required, and the names of the environment's CAs that issue
     // clients' certificates are sent as hints: the verifier's defaults.
-    let verifier = CertvalClientVerifier::new(Arc::new(pe), settings)
+    let mut verifier = CertvalClientVerifier::new(Arc::new(pe), settings)
         .map_err(setup_error)?
         .with_observer(move |path, results| {
             if let Ok(mut accepted) = observed.lock() {
                 *accepted = Some((path.clone(), results.clone()));
             }
         });
+    if let Some(alternates) = args.alternates {
+        // Without hints: those from the environment could name an alternate's issuer only, and a
+        // client that chooses by them would not offer the certificate that carries it.
+        verifier = verifier
+            .with_alternates(alternates.into())
+            .with_root_hint_subjects(vec![])
+            .map_err(setup_error)?;
+    }
     let peer_certificates: Arc<Mutex<Option<PeerCertificates>>> = Arc::default();
     let client_verifier_plus = CertvalClientVerifierPlus {
         verifier,
